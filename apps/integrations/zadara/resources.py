@@ -16,6 +16,7 @@ import hashlib
 import json
 import logging
 import time
+from datetime import datetime, timezone
 from urllib.parse import urlencode, urlsplit
 
 from django.conf import settings
@@ -728,6 +729,59 @@ def _query_history(token: str, metrics: dict[str, str], entity_id: str, period: 
 def get_project_metrics(token: str, project_id: str, period: str = '24h') -> dict:
     """Utilisation of a whole project, as the cloud itself aggregates it."""
     return _query_history(token, PROJECT_METRICS, project_id, period)
+
+
+def _last_points(payload) -> list[tuple[str, float]]:
+    """`query_last` answers with `[entity_id, value]` pairs.
+
+    A metric this cluster does not collect comes back as an error string. That
+    is "no sample", not a failed request — the same convention as the history
+    query above.
+    """
+    if not isinstance(payload, list):
+        return []
+    points = []
+    for row in payload:
+        if not isinstance(row, (list, tuple)) or len(row) < 2 or row[1] is None:
+            continue
+        try:
+            points.append((str(row[0]), float(row[1])))
+        except (TypeError, ValueError):
+            continue
+    return points
+
+
+def get_network_traffic(token: str) -> dict:
+    """Current interface speed of every project, plus the cluster totals.
+
+    Omitting `entity_ids` is what makes the cloud return every tenant in one
+    sample. These counters are the speed of the project's virtual interfaces:
+    traffic between machines, TAS-IX and the public internet are one number.
+    """
+    names = {
+        'tenantTx': 'network__tx_kbps__of__tenant__in__kbps',
+        'tenantRx': 'network__rx_kbps__of__tenant__in__kbps',
+        'clusterTx': 'network__tx_kbps__of__cluster__in__kbps',
+        'clusterRx': 'network__rx_kbps__of__cluster__in__kbps',
+    }
+    queries = {key: ['query_last', {'metric_name': name}] for key, name in names.items()}
+    data = _authed_get(f'{METRICS_PATH}?queries={json.dumps(queries)}', token) or {}
+
+    projects: dict[str, dict] = {}
+    for key, field in (('tenantTx', 'txKbps'), ('tenantRx', 'rxKbps')):
+        for entity_id, value in _last_points(data.get(key)):
+            row = projects.setdefault(entity_id, {'projectId': entity_id, 'txKbps': None, 'rxKbps': None})
+            row[field] = round(value, 3)
+
+    def cluster_value(key: str):
+        points = _last_points(data.get(key))
+        return round(points[0][1], 3) if points else None
+
+    return {
+        'takenAt': datetime.now(timezone.utc).isoformat(),
+        'cluster': {'txKbps': cluster_value('clusterTx'), 'rxKbps': cluster_value('clusterRx')},
+        'projects': list(projects.values()),
+    }
 
 
 def get_vm_metrics(token: str, vm_id: str, period: str = '24h') -> dict:

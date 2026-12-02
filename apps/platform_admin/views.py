@@ -22,6 +22,7 @@ from apps.audit.serializers import AuditLogSerializer
 from apps.common.exceptions import AppError
 from apps.common.pagination import EnvelopePagination
 from apps.integrations.zadara import identity as zadara_identity
+from apps.integrations.zadara import resources as zadara_resources
 from apps.integrations.zadara import service as zadara_service
 from apps.integrations.zadara.exceptions import ZadaraError
 
@@ -365,6 +366,61 @@ def _utilisation(totals: dict, capacity: dict) -> dict:
             continue
         out[key] = {'used': used, 'total': installed, 'percent': round(used / installed * 100, 1)}
     return out
+
+
+class TrafficView(PlatformAPIView):
+    """
+    GET /platform/traffic — interface speed of every project, right now.
+
+    The service token is cluster-wide and read-only, which is the only reason
+    one request can name every tenant. The figures are virtual-interface
+    kilobits per second. They are not a split between TAS-IX and the public
+    internet: the cloud does not publish that split.
+    """
+
+    permission_classes = [IsPlatformAdmin]
+
+    def get(self, request):
+        try:
+            token = zadara_service.get_service_token()
+            traffic = zadara_resources.get_network_traffic(token)
+        except ZadaraError as err:
+            raise AppError(message='Could not read network traffic.', code=err.code, status_code=502) from err
+
+        labels = _project_labels()
+        projects = []
+        for row in traffic['projects']:
+            label = labels.get(row['projectId'], {})
+            projects.append({**row, **label})
+        projects.sort(key=lambda row: (row['txKbps'] is None, -(row['txKbps'] or 0), row.get('account') or ''))
+
+        return Response({'data': {**traffic, 'projects': projects}})
+
+
+def _project_labels() -> dict[str, dict]:
+    """project id -> account and project name, from the cached directory.
+
+    A domain the service token cannot list is skipped. Its projects still
+    appear in the traffic table, untitled, rather than taking the page down.
+    """
+    labels = {}
+    try:
+        domains = zadara_service.list_domains()
+    except ZadaraError:
+        return labels
+
+    for domain in domains:
+        try:
+            projects = zadara_service.list_domain_project_details(domain['id'])
+        except ZadaraError:
+            continue
+        for project in projects:
+            labels[project['id']] = {
+                'accountId': domain['id'],
+                'account': domain['name'],
+                'project': project['name'],
+            }
+    return labels
 
 
 class HealthView(PlatformAPIView):

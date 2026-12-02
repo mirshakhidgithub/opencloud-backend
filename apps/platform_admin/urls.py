@@ -23,6 +23,7 @@ from .views import (
     AuditView,
     HealthView,
     ResourcesView,
+    TrafficView,
     UserDetailView,
     UsersView,
 )
@@ -39,6 +40,7 @@ urlpatterns = [
     path('users', UsersView.as_view(), name='platform-users'),
     path('users/<str:user_id>', UserDetailView.as_view(), name='platform-user-detail'),
     path('resources', ResourcesView.as_view(), name='platform-resources'),
+    path('traffic', TrafficView.as_view(), name='platform-traffic'),
     path('health', HealthView.as_view(), name='platform-health'),
     path('audit', AuditView.as_view(), name='platform-audit'),
     path('activity', ActivityView.as_view(), name='platform-activity'),
