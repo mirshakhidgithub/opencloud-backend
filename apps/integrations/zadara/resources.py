@@ -681,7 +681,7 @@ PROJECT_METRICS = {
 }
 
 
-def _query_history(token: str, metrics: dict[str, str], entity_id: str, period: str) -> dict:
+def _query_history(token: str, metrics: dict[str, str], entity_id: str, period: str, statistic: str = 'max') -> dict:
     """Run one history query per metric for a single entity and normalise it."""
     if period not in METRIC_PERIODS:
         raise ZadaraError('invalid_request', f'Unknown period: {period}', 400)
@@ -698,7 +698,7 @@ def _query_history(token: str, metrics: dict[str, str], entity_id: str, period: 
                 'entity_ids': [entity_id],
                 'start_timestamp': start,
                 'end_timestamp': end,
-                'statistic': 'max',
+                'statistic': statistic,
                 'interval': interval,
                 'time_type': unit,
                 'fill_type': 'null',
@@ -782,6 +782,34 @@ def get_network_traffic(token: str) -> dict:
         'cluster': {'txKbps': cluster_value('clusterTx'), 'rxKbps': cluster_value('clusterRx')},
         'projects': list(projects.values()),
     }
+
+
+# Same two counters as the live table, asked as a time series. `mean` is the
+# average speed inside each bucket; `max` would draw the spike and hide the
+# shape the operator is asking for.
+TRAFFIC_HISTORY = {
+    'cluster': {
+        'txKbps': 'network__tx_kbps__of__cluster__in__kbps',
+        'rxKbps': 'network__rx_kbps__of__cluster__in__kbps',
+    },
+    'project': {
+        'txKbps': 'network__tx_kbps__of__tenant__in__kbps',
+        'rxKbps': 'network__rx_kbps__of__tenant__in__kbps',
+    },
+}
+
+
+def get_traffic_history(token: str, period: str = '24h', project_id: str | None = None) -> dict:
+    """How interface speed moved over `period`, for the cluster or one project.
+
+    The cluster's own id in this API is the string ``cluster``. A project id
+    selects that tenant instead. Points are ``[unix_ms, kbps]``.
+    """
+    scope = 'project' if project_id else 'cluster'
+    history = _query_history(token, TRAFFIC_HISTORY[scope], project_id or 'cluster', period, statistic='mean')
+    history['scope'] = scope
+    history['projectId'] = project_id
+    return history
 
 
 def get_vm_metrics(token: str, vm_id: str, period: str = '24h') -> dict:

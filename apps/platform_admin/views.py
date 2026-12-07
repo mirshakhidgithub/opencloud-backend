@@ -381,11 +381,15 @@ class TrafficView(PlatformAPIView):
     permission_classes = [IsPlatformAdmin]
 
     def get(self, request):
+        period = request.query_params.get('period') or '24h'
+        project_id = request.query_params.get('project') or None
         try:
             token = zadara_service.get_service_token()
             traffic = zadara_resources.get_network_traffic(token)
+            history = zadara_resources.get_traffic_history(token, period, project_id)
         except ZadaraError as err:
-            raise AppError(message='Could not read network traffic.', code=err.code, status_code=502) from err
+            status = 400 if err.code == 'invalid_request' else 502
+            raise AppError(message='Could not read network traffic.', code=err.code, status_code=status) from err
 
         labels = _project_labels()
         projects = []
@@ -394,7 +398,11 @@ class TrafficView(PlatformAPIView):
             projects.append({**row, **label})
         projects.sort(key=lambda row: (row['txKbps'] is None, -(row['txKbps'] or 0), row.get('account') or ''))
 
-        return Response({'data': {**traffic, 'projects': projects}})
+        subject = labels.get(project_id, {}) if project_id else {}
+        named = ' · '.join(part for part in (subject.get('account'), subject.get('project')) if part)
+        history['label'] = named or project_id or 'Облако'
+
+        return Response({'data': {**traffic, 'projects': projects, 'history': history}})
 
 
 def _project_labels() -> dict[str, dict]:
