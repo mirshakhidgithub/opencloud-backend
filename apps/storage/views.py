@@ -4,7 +4,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from apps.accounts import backups
+from apps.accounts import backups, system_resources
 from apps.authentication import vault
 from apps.common.concurrency import gather
 from apps.common.exceptions import AppError
@@ -49,8 +49,12 @@ class VolumeListView(APIView):
                 )
             raise AppError(message='Failed to load volumes', code=code, status_code=502)
 
-        volumes = results['volumes'].value
-        names = {vm['id']: vm['name'] for vm in results['machines'].value or []}
+        machines = results['machines'].value or []
+        # The disks of the cloud's own machines (a VPC's DNS server) are not the
+        # client's. Without the machine list they cannot be told apart; the list
+        # is then shown whole rather than not at all.
+        volumes = system_resources.without_system_volumes(results['volumes'].value, machines)
+        names = {vm['id']: vm['name'] for vm in machines}
 
         for volume in volumes:
             volume['attachedToName'] = names.get(volume['attachedToId'] or '', '')

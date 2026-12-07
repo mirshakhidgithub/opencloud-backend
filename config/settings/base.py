@@ -60,6 +60,8 @@ LOCAL_APPS = [
     'apps.audit',
     'apps.admin_api',
     'apps.platform_admin',
+    'apps.signup',
+    'apps.orders',
     'apps.integrations.zadara',
 ]
 
@@ -153,6 +155,17 @@ CELERY_BEAT_SCHEDULE = {
     'capture-usage-snapshots': {
         'task': 'billing.capture_usage_snapshots',
         'schedule': crontab(hour=BILLING_SNAPSHOT_HOUR, minute=BILLING_SNAPSHOT_MINUTE),
+    },
+    # A callback says the money arrived; Paylov's own API is asked to confirm it.
+    'verify-paylov-payments': {
+        'task': 'orders.verify_payments',
+        'schedule': crontab(minute='*/10'),
+    },
+    # Quotas of self-service accounts follow the cloud's own machines in them
+    # (a DNS server per VPC): paid package + exactly what those hold.
+    'sync-account-quotas': {
+        'task': 'orders.sync_quotas',
+        'schedule': crontab(minute='*/15'),
     },
 }
 
@@ -280,6 +293,35 @@ ZADARA_SERVICE_ACCOUNT = env('ZADARA_SERVICE_ACCOUNT', default='')
 ZADARA_SERVICE_USERNAME = env('ZADARA_SERVICE_USERNAME', default='')
 ZADARA_SERVICE_PASSWORD = env('ZADARA_SERVICE_PASSWORD', default='')
 ZADARA_SERVICE_PROJECT = env('ZADARA_SERVICE_PROJECT', default='')
+# Provisioning account — an MSP login allowed to CREATE accounts. Separate from
+# the read-only service account above, which the cabinet process uses on every
+# sign-in; only the admin panel process and the Celery worker need this one.
+ZADARA_PROVISIONER_ACCOUNT = env('ZADARA_PROVISIONER_ACCOUNT', default='')
+ZADARA_PROVISIONER_USERNAME = env('ZADARA_PROVISIONER_USERNAME', default='')
+ZADARA_PROVISIONER_PASSWORD = env('ZADARA_PROVISIONER_PASSWORD', default='')
+ZADARA_PROVISIONER_PROJECT = env('ZADARA_PROVISIONER_PROJECT', default='')
+
+# What a new client account is set up with — the choices an operator makes in
+# the console by hand, as ids of this cluster (see `manage.py zadara_quota_keys`).
+ZADARA_ONBOARDING_EDGENET_IP_POOL_ID = env('ZADARA_ONBOARDING_EDGENET_IP_POOL_ID', default='')
+ZADARA_ONBOARDING_STRATO_POLICY_IDS = env.list('ZADARA_ONBOARDING_STRATO_POLICY_IDS', default=[])
+ZADARA_ONBOARDING_AWS_POLICY_IDS = env.list('ZADARA_ONBOARDING_AWS_POLICY_IDS', default=[])
+# The client's user is a plain project member, not tenant_admin (decided 2026-12-07).
+ZADARA_ONBOARDING_ROLE = env('ZADARA_ONBOARDING_ROLE', default='_member_')
+# The one volume type each paid medium is granted on. Every other volume type
+# gets no capacity beyond what the cloud's own machines hold on it.
+ZADARA_ONBOARDING_SSD_VOLUME_TYPE_ID = env('ZADARA_ONBOARDING_SSD_VOLUME_TYPE_ID', default='')
+ZADARA_ONBOARDING_HDD_VOLUME_TYPE_ID = env('ZADARA_ONBOARDING_HDD_VOLUME_TYPE_ID', default='')
+# The account quota that caps Elastic IPs. Not seen in the console capture;
+# find it with `manage.py zadara_quota_keys <account>`.
+ZADARA_QUOTA_KEY_ELASTIC_IP = env('ZADARA_QUOTA_KEY_ELASTIC_IP', default='')
+# Room for the cloud's own machines until they can be measured: every VPC gets
+# a DNS machine of about this size (msit.VPC_DNS: 1 vCPU, 2 GB, 4 GB disk).
+# Once the account exists, the quota sync measures the real ones instead.
+ZADARA_SYSTEM_VM_VCPUS = env.int('ZADARA_SYSTEM_VM_VCPUS', default=1)
+ZADARA_SYSTEM_VM_RAM_MB = env.int('ZADARA_SYSTEM_VM_RAM_MB', default=2048)
+ZADARA_SYSTEM_VM_DISK_GB = env.int('ZADARA_SYSTEM_VM_DISK_GB', default=4)
+
 # Fernet key used to encrypt cached Zadara tokens at rest (token vault).
 TOKEN_VAULT_KEY = env('TOKEN_VAULT_KEY', default='')
 
@@ -292,6 +334,57 @@ ZADARA_TOKEN_TTL = env.int('ZADARA_TOKEN_TTL', default=3 * 60 * 60)
 # the vault had gone, so the guards let the dashboard render while every request
 # on it failed. One number for both, and the user is asked to sign in instead.
 SESSION_COOKIE_AGE = ZADARA_TOKEN_TTL
+
+# --------------------------------------------------------------------------- #
+# Paylov — card payments for orders (apps/integrations/paylov, apps/orders)
+# --------------------------------------------------------------------------- #
+# Checkout: the link the customer pays through. Sandbox and production differ
+# only in these hosts and the credentials below.
+PAYLOV_MERCHANT_ID = env('PAYLOV_MERCHANT_ID', default='')
+PAYLOV_CHECKOUT_URL = env('PAYLOV_CHECKOUT_URL', default='https://my.paylov.uz/checkout/create')
+# Where Paylov sends the customer back. The order id is appended as ?order=<id>;
+# the page there must ask the backend, never assume the payment went through.
+PAYLOV_RETURN_URL = env('PAYLOV_RETURN_URL', default=f'{FRONTEND_BASE_URL.rstrip("/")}/orders/payment-return')
+
+# Merchant API (we call Paylov: transaction status, cancel). Either a ready
+# Bearer token (PAYLOV_ACCESS_TOKEN — what a sandbox may hand out), or the OAuth2
+# password grant: consumer key/secret from onboarding plus the merchant login.
+PAYLOV_API_URL = env('PAYLOV_API_URL', default='')
+PAYLOV_ACCESS_TOKEN = env('PAYLOV_ACCESS_TOKEN', default='')
+PAYLOV_CONSUMER_KEY = env('PAYLOV_CONSUMER_KEY', default='')
+PAYLOV_CONSUMER_SECRET = env('PAYLOV_CONSUMER_SECRET', default='')
+PAYLOV_USERNAME = env('PAYLOV_USERNAME', default='')
+PAYLOV_PASSWORD = env('PAYLOV_PASSWORD', default='')
+PAYLOV_HTTP_TIMEOUT = env.int('PAYLOV_HTTP_TIMEOUT', default=15)
+
+# Callbacks (Paylov calls us: transaction.check / transaction.perform) arrive
+# with HTTP Basic auth — the login and password registered next to the callback
+# URL in Paylov's merchant settings. Unset means every callback is refused.
+PAYLOV_CALLBACK_LOGIN = env('PAYLOV_CALLBACK_LOGIN', default='')
+PAYLOV_CALLBACK_PASSWORD = env('PAYLOV_CALLBACK_PASSWORD', default='')
+
+# --------------------------------------------------------------------------- #
+# E-mail — sign-up codes and order notices
+# --------------------------------------------------------------------------- #
+# The console backend prints mail to the log instead of sending it: the safe
+# default for a developer machine. Production sets the SMTP backend and host.
+EMAIL_BACKEND = env('EMAIL_BACKEND', default='django.core.mail.backends.console.EmailBackend')
+EMAIL_HOST = env('EMAIL_HOST', default='localhost')
+EMAIL_PORT = env.int('EMAIL_PORT', default=587)
+EMAIL_HOST_USER = env('EMAIL_HOST_USER', default='')
+EMAIL_HOST_PASSWORD = env('EMAIL_HOST_PASSWORD', default='')
+EMAIL_USE_TLS = env.bool('EMAIL_USE_TLS', default=True)
+# Mail is sent inside requests (Paylov's callback among them): a hung SMTP
+# server must cost seconds, not the request.
+EMAIL_TIMEOUT = env.int('EMAIL_TIMEOUT', default=10)
+DEFAULT_FROM_EMAIL = env('DEFAULT_FROM_EMAIL', default='OpenCloud <no-reply@opencloud.uz>')
+
+# Operators told when an order is paid and waits for a decision.
+ORDER_NOTIFY_EMAILS = env.list('ORDER_NOTIFY_EMAILS', default=[])
+
+# How long an unpaid order can still be paid. The amount is fixed when the order
+# is created; a price change must not reach an order someone is paying for.
+ORDER_PAYMENT_TTL_MINUTES = env.int('ORDER_PAYMENT_TTL_MINUTES', default=60)
 
 # --------------------------------------------------------------------------- #
 # I18N / static

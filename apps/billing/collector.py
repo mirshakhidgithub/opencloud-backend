@@ -15,7 +15,7 @@ not the collector, is where the account boundary is enforced.
 import logging
 from datetime import date, datetime, timezone
 
-from apps.accounts import backups
+from apps.accounts import backups, system_resources
 from apps.integrations.zadara import resources as zadara_resources
 from apps.integrations.zadara import service as zadara_service
 from apps.integrations.zadara.exceptions import ZadaraError
@@ -63,7 +63,14 @@ def measure_cluster(token: str) -> dict[str, dict]:
 
             return None
 
-    for vm in source('machines', lambda: zadara_resources.list_vms(token)) or []:
+    vms = source('machines', lambda: zadara_resources.list_vms(token)) or []
+    # The cloud's own machines in a client's project (a VPC's DNS server) and
+    # their disks are not the client's: neither billed nor shown as usage.
+    system_ids = system_resources.system_vm_ids(vms)
+
+    for vm in vms:
+        if vm.get('id') in system_ids:
+            continue
         entry = bucket(vm.get('projectId'))
         if entry is None:
             continue
@@ -77,6 +84,8 @@ def measure_cluster(token: str) -> dict[str, dict]:
             entry['ram_mb'] += vm['ramMB']
 
     for volume in source('volumes', lambda: zadara_resources.list_volumes(token)) or []:
+        if system_resources.is_system_volume(volume, system_ids):
+            continue
         entry = bucket(volume.get('projectId'))
         if entry is None:
             continue
