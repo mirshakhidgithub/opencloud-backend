@@ -118,11 +118,13 @@ def _items(data, key: str) -> list[dict]:
 # -- Account (domain) -------------------------------------------------------- #
 
 
+def list_domains(token: str) -> list[dict]:
+    return _items(_checked(request('GET', DOMAINS_PATH, token=token), 'list accounts'), 'domains')
+
+
 def find_domain(token: str, name: str) -> dict | None:
     # This deployment rejects ?name= on /domains; list and match locally.
-    data = _checked(request('GET', DOMAINS_PATH, token=token), 'list accounts')
-
-    return next((d for d in _items(data, 'domains') if str(d.get('name', '')).lower() == name.lower()), None)
+    return next((d for d in list_domains(token) if str(d.get('name', '')).lower() == name.lower()), None)
 
 
 def create_domain(token: str, name: str, description: str) -> dict:

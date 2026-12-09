@@ -23,6 +23,32 @@ env_file = BASE_DIR / '.env'
 if env_file.exists():
     env.read_env(str(env_file))
 
+
+def _secret(name: str) -> str:
+    """
+    A secret from the file named by `<name>_FILE`, or else from `<name>` itself.
+
+    The file form is for production: a mounted secret is visible only to the
+    containers it is mounted into, while an environment variable is visible in
+    `docker inspect` and `/proc/<pid>/environ` of every container that shares
+    the .env. Only the trailing newline an editor or `echo` leaves is dropped.
+    """
+    path = env(f'{name}_FILE', default='')
+    if not path:
+        return env(name, default='')
+    try:
+        return Path(path).read_text(encoding='utf-8').rstrip('\r\n')
+    except OSError as err:
+        from django.core.exceptions import ImproperlyConfigured
+
+        raise ImproperlyConfigured(f'{name}_FILE={path} cannot be read: {err.strerror}') from None
+
+
+# Which of the deployment's processes this is: cabinet, admin, worker or beat
+# (set per service in docker-compose.prod.yml). Production settings use it to
+# refuse a secret that has reached a process which has no business holding it.
+OPENCLOUD_PROCESS = env('OPENCLOUD_PROCESS', default='')
+
 SECRET_KEY = env('DJANGO_SECRET_KEY', default='dev-insecure-change-me')
 DEBUG = env('DJANGO_DEBUG')
 ALLOWED_HOSTS = env('DJANGO_ALLOWED_HOSTS')
@@ -293,12 +319,15 @@ ZADARA_SERVICE_ACCOUNT = env('ZADARA_SERVICE_ACCOUNT', default='')
 ZADARA_SERVICE_USERNAME = env('ZADARA_SERVICE_USERNAME', default='')
 ZADARA_SERVICE_PASSWORD = env('ZADARA_SERVICE_PASSWORD', default='')
 ZADARA_SERVICE_PROJECT = env('ZADARA_SERVICE_PROJECT', default='')
-# Provisioning account — an MSP login allowed to CREATE accounts. Separate from
-# the read-only service account above, which the cabinet process uses on every
-# sign-in; only the admin panel process and the Celery worker need this one.
+# Provisioning account — an MSP login allowed to CREATE accounts, users and
+# quotas. Separate from the read-only service account above, which the cabinet
+# process uses on every sign-in. Only the Celery worker uses it: the admin panel
+# queues provisioning, it does not perform it. In production the password comes
+# from a secret file mounted into the worker alone (ZADARA_PROVISIONER_PASSWORD_FILE),
+# and prod.py refuses to start if it shows up anywhere else.
 ZADARA_PROVISIONER_ACCOUNT = env('ZADARA_PROVISIONER_ACCOUNT', default='')
 ZADARA_PROVISIONER_USERNAME = env('ZADARA_PROVISIONER_USERNAME', default='')
-ZADARA_PROVISIONER_PASSWORD = env('ZADARA_PROVISIONER_PASSWORD', default='')
+ZADARA_PROVISIONER_PASSWORD = _secret('ZADARA_PROVISIONER_PASSWORD')
 ZADARA_PROVISIONER_PROJECT = env('ZADARA_PROVISIONER_PROJECT', default='')
 
 # What a new client account is set up with — the choices an operator makes in

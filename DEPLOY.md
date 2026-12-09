@@ -119,6 +119,43 @@ redirects to /login and the console is unusable while looking healthy. Both
 processes read this one `.env`, so the list carries both public domains and both
 service names.
 
+### The provisioning password (a file, not `.env`)
+
+Self-service orders are turned into cloud accounts by a separate MSP login,
+`msp_provisioner` (Symp API policies: `IdentityFullAccess`, `QuotasFullAccess`,
+`VPCFullAccess`, `StratoReadOnlyAccess`; no MFA — nobody is there to answer it).
+It can create accounts, users and quotas anywhere in the cloud, so its password
+does **not** go in `.env`: that file reaches every container, the public cabinet
+API included. Account, user name and project do go in `.env`
+(`ZADARA_PROVISIONER_ACCOUNT/USERNAME/PROJECT`); the password goes in a file that
+compose mounts into the **worker alone** — the only process that creates accounts.
+
+```bash
+cd /srv/opencloud/backend                              # as root
+install -d -m 700 secrets
+# The stack does not start without the file. Until the account exists, leave it
+# empty: the worker then just reports provisioning as not configured.
+install -m 600 /dev/null secrets/zadara_provisioner_password
+# The password is typed at a hidden prompt, so it lands in no shell history:
+read -rsp 'Provisioner password: ' PW && printf '%s' "$PW" > secrets/zadara_provisioner_password; unset PW; echo
+chown 10001 secrets/zadara_provisioner_password && chmod 400 secrets/zadara_provisioner_password
+```
+
+Owner `10001` is the uid the containers run as; without swarm, compose mounts
+the file with its host owner and mode, so nobody else on the host or in other
+containers can read it. `secrets/` is in `.gitignore` and `.dockerignore`.
+
+Production refuses to start if the password appears anywhere else: as
+`ZADARA_PROVISIONER_PASSWORD` in the environment (e.g. left in `.env`), or in
+any process but the worker (`OPENCLOUD_PROCESS`, set per service in the compose
+file). After `up`, check it from the worker — read-only, it creates nothing:
+
+```bash
+docker compose -f docker-compose.prod.yml exec worker python manage.py zadara_provisioner_check har-test
+```
+
+A `✗ … → needs <Policy>` line names the Symp API policy the account is missing.
+
 ```bash
 docker compose -f docker-compose.prod.yml up -d --build
 docker compose -f docker-compose.prod.yml ps          # web and web-admin healthy
