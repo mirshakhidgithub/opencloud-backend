@@ -1,0 +1,55 @@
+"""Background work for orders. Scheduled by Celery beat (see settings)."""
+
+import logging
+
+from celery import shared_task
+
+from apps.integrations.paylov import client as paylov
+from apps.integrations.paylov.exceptions import PaylovError
+
+from . import provisioning, services
+
+logger = logging.getLogger('payments')
+
+# Per run. A backlog larger than this drains over the next runs.
+BATCH = 100
+
+
+@shared_task(name='orders.verify_payments')
+def verify_payments() -> dict:
+    expired = services.expire_orders()
+
+    if not paylov.is_configured():
+        logger.info('paylov API is not configured; payments stay unverified')
+        return {'expired': expired, 'skipped': True}
+
+    verified = failed = 0
+    for payment in services.payments_to_verify()[:BATCH]:
+        try:
+            if services.verify_payment(payment).verified_at:
+                verified += 1
+        except PaylovError as err:
+            failed += 1
+            logger.warning('paylov verify: transaction %s: %s', payment.transaction_id, err.code)
+
+    return {'expired': expired, 'verified': verified, 'failed': failed}
+
+
+@shared_task(name='orders.provision')
+def provision_order(order_id: int) -> str | None:
+    """Create an approved order's account in the cloud. Safe to run twice:
+    the order is claimed under a lock, and every step resumes."""
+    order = provisioning.provision(order_id)
+
+    return order.status if order else None
+
+
+@shared_task(name='orders.sync_quotas')
+def sync_quotas() -> dict:
+    from apps.integrations.zadara import provisioning as cloud
+
+    if not cloud.is_configured():
+        logger.info('provisioning account is not configured; quotas not synced')
+        return {'skipped': True}
+
+    return provisioning.sync_quotas()

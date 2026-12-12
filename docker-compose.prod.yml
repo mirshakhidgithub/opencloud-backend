@@ -34,6 +34,7 @@ services:
     env_file: .env
     environment:
       DJANGO_SETTINGS_MODULE: config.settings.prod
+      OPENCLOUD_PROCESS: cabinet
       REDIS_URL: redis://redis:6379/0
       CELERY_BROKER_URL: redis://redis:6379/0
       # The vault and MFA tickets live in the cache; a per-process one would log
@@ -95,6 +96,7 @@ services:
     environment:
       DJANGO_SETTINGS_MODULE: config.settings.prod
       PLATFORM_ADMIN_PROCESS: 'true'
+      OPENCLOUD_PROCESS: admin
       REDIS_URL: redis://redis:6379/0
       CELERY_BROKER_URL: redis://redis:6379/0
       USE_REDIS_CACHE: 'true'
@@ -127,8 +129,15 @@ services:
     restart: unless-stopped
     command: celery -A config worker -l info --concurrency 2
     env_file: .env
+    # The one container that creates client accounts in the cloud, so the one
+    # that gets the provisioning password — as a file, not a variable, so it is
+    # absent from `docker inspect` and from every other container. See DEPLOY.md.
+    secrets:
+      - zadara_provisioner_password
     environment:
       DJANGO_SETTINGS_MODULE: config.settings.prod
+      OPENCLOUD_PROCESS: worker
+      ZADARA_PROVISIONER_PASSWORD_FILE: /run/secrets/zadara_provisioner_password
       REDIS_URL: redis://redis:6379/0
       CELERY_BROKER_URL: redis://redis:6379/0
       USE_REDIS_CACHE: 'true'
@@ -149,6 +158,7 @@ services:
     env_file: .env
     environment:
       DJANGO_SETTINGS_MODULE: config.settings.prod
+      OPENCLOUD_PROCESS: beat
       REDIS_URL: redis://redis:6379/0
       CELERY_BROKER_URL: redis://redis:6379/0
       USE_REDIS_CACHE: 'true'
@@ -163,6 +173,15 @@ services:
 volumes:
   redis-data:
   beat-schedule:
+
+# Without swarm, compose bind-mounts the file as it is on the host — its owner
+# and mode included. The container runs as uid 10001, so the file must be
+# readable by that uid and by nobody else: `chown 10001 …; chmod 400 …`.
+# It must exist for the stack to start; leave it empty until the provisioning
+# account is set up and the worker simply reports provisioning as unconfigured.
+secrets:
+  zadara_provisioner_password:
+    file: ./secrets/zadara_provisioner_password
 
 # Shared with the frontend stack so Next can reach `web` by name without either
 # service being exposed outside the host.

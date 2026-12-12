@@ -21,7 +21,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.audit.models import AuditLog
-from apps.accounts import backups
+from apps.accounts import backups, system_resources
 from apps.audit.services import record
 from apps.authentication import vault
 from apps.common.concurrency import gather
@@ -107,14 +107,18 @@ def _live_measurements(token: str, project_id: str, *, with_backups: bool = True
     def mine(name):
         return [item for item in results[name].value or [] if item.get('projectId') == project_id]
 
-    for vm in mine('machines'):
+    # As the daily collector does: the cloud's own machines and their disks
+    # are neither shown to the client nor priced.
+    all_machines = mine('machines')
+
+    for vm in system_resources.without_system_vms(all_machines):
         values['vms_total'] += 1
         if vm['status'].lower() in RUNNING:
             values['vms_running'] += 1
             values['vcpus'] += vm['vcpus']
             values['ram_mb'] += vm['ramMB']
 
-    for volume in mine('volumes'):
+    for volume in system_resources.without_system_volumes(mine('volumes'), all_machines):
         key = {'SSD': 'ssd_gib', 'HDD': 'hdd_gib'}.get(volume.get('media') or '', 'unlabelled_gib')
         values[key] += volume['sizeGiB']
 

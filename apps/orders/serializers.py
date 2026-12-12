@@ -1,0 +1,105 @@
+"""Orders as the API shows them — to their applicant, and to operators.
+
+`amountTiyin` is the exact figure; `amount` is the same money as a decimal
+string for display. No floats: they would round a tiyin away sooner or later.
+"""
+
+from .models import Order, Payment
+
+
+def money(tiyin: int) -> str:
+    return f'{tiyin // 100}.{tiyin % 100:02d}'
+
+
+def _at(value):
+    return value.isoformat() if value else None
+
+
+def payment_payload(payment: Payment) -> dict:
+    return {
+        'id': payment.pk,
+        'provider': payment.provider,
+        'transactionId': payment.transaction_id,
+        'amountTiyin': payment.amount_tiyin,
+        'amount': money(payment.amount_tiyin),
+        'isDuplicate': payment.is_duplicate,
+        'providerStatus': payment.provider_status,
+        'verifiedAt': _at(payment.verified_at),
+        'checkedAt': _at(payment.checked_at),
+        'cancelledAt': _at(payment.cancelled_at),
+        'refundRequestedAt': _at(payment.refund_requested_at),
+        'refundError': payment.refund_error or None,
+        'performedAt': _at(payment.performed_at),
+    }
+
+
+def order_payload(order: Order, *, operator: bool = False) -> dict:
+    data = {
+        'id': order.pk,
+        'status': order.status,
+        'accountName': order.account_name,
+        'months': order.months,
+        'items': order.items,
+        'amountTiyin': order.amount_tiyin,
+        'amount': money(order.amount_tiyin),
+        'currency': order.currency,
+        'createdAt': _at(order.created_at),
+        'expiresAt': _at(order.expires_at),
+        'payable': order.is_payable,
+        'paidAt': _at(order.paid_at),
+        'approvedAt': _at(order.approved_at),
+        'rejectedAt': _at(order.rejected_at),
+        'rejectReason': order.reject_reason or None,
+        'provisionedAt': _at(order.provisioned_at),
+        # How to sign in, once there is something to sign in to.
+        'username': order.zadara_username or None if order.status == Order.ACTIVE else None,
+    }
+    if not operator:
+        return data
+
+    applicant = order.applicant
+    payments = list(order.payments.all())
+    settling = next((p for p in payments if not p.cancelled_at and not p.is_duplicate), None)
+
+    data.update(
+        {
+            'email': order.email,
+            'description': order.description,
+            'approvedBy': order.approved_by or None,
+            'rejectedBy': order.rejected_by or None,
+            'provisioning': {
+                'step': order.provision_step or None,
+                'error': order.provision_error or None,
+                'domainId': order.zadara_domain_id or None,
+                'projectId': order.zadara_project_id or None,
+                'userId': order.zadara_user_id or None,
+                'quotaLimits': order.quota_limits or {},
+            },
+            'applicant': (
+                {
+                    'id': applicant.pk,
+                    'email': applicant.email,
+                    'kind': applicant.kind,
+                    'contactName': applicant.contact_name,
+                    'phone': applicant.phone,
+                    'legalName': applicant.legal_name,
+                    'taxId': applicant.tax_id,
+                    'address': applicant.address,
+                    'director': applicant.director,
+                }
+                if applicant
+                else None
+            ),
+            'payments': [payment_payload(p) for p in payments],
+            'paymentVerified': bool(settling and settling.verified_at),
+            # Money held that this order no longer stands on: duplicates, and
+            # everything on a rejected order. An operator has to see it.
+            'refundsOutstanding': sum(
+                1
+                for p in payments
+                if not p.cancelled_at and (p.is_duplicate or order.status == Order.REJECTED)
+            ),
+        }
+    )
+
+    return data

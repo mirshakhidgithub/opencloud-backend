@@ -16,6 +16,14 @@ from .billing_views import (
     InvoiceListView,
     TariffView,
 )
+from .order_views import (
+    OrderApproveView,
+    OrderDetailView,
+    OrderProvisionView,
+    OrderRejectView,
+    OrdersView,
+    PaymentRefundView,
+)
 from .views import (
     AccountDetailView,
     AccountsView,
@@ -50,4 +58,10 @@ urlpatterns = [
     path('billing/<str:account>/profile', AccountProfileView.as_view(), name='platform-account-profile'),
     path('invoices', InvoiceListView.as_view(), name='platform-invoices'),
     path('tariffs', TariffView.as_view(), name='platform-tariffs'),
+    path('orders', OrdersView.as_view(), name='platform-orders'),
+    path('orders/<int:order_id>', OrderDetailView.as_view(), name='platform-order'),
+    path('orders/<int:order_id>/approve', OrderApproveView.as_view(), name='platform-order-approve'),
+    path('orders/<int:order_id>/reject', OrderRejectView.as_view(), name='platform-order-reject'),
+    path('orders/<int:order_id>/provision', OrderProvisionView.as_view(), name='platform-order-provision'),
+    path('payments/<int:payment_id>/refund', PaymentRefundView.as_view(), name='platform-payment-refund'),
 ]

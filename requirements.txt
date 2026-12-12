@@ -5,6 +5,9 @@ django-cors-headers==4.7.0
 drf-spectacular==0.28.0
 psycopg[binary]==3.2.13
 celery==5.4.0
+# Pinned: celery does not pin it, and kombu 5.7 refuses redis-py < 6.1 — a fresh
+# build pulled 5.7 and the worker could not reach the broker. 5.6.2 is what ran in production.
+kombu==5.6.2
 redis==5.2.1
 gunicorn==23.0.0
 # Serves Django's own static files (admin, Swagger UI) from gunicorn, so nginx

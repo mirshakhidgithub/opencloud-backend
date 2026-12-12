@@ -1,0 +1,100 @@
+"""
+E-mail about orders. Plain text, in Russian — the customers' language.
+
+Every function here swallows its own failure: a notice is a courtesy, and a
+broken SMTP server must not turn a recorded payment or an operator's decision
+into a 500. Failures are logged with the order id so they can be resent by hand.
+"""
+
+import logging
+
+from django.conf import settings
+from django.core.mail import send_mail
+
+from .models import Order
+
+logger = logging.getLogger('payments')
+
+
+def _send(subject: str, body: str, recipients: list[str], order: Order) -> None:
+    recipients = [r for r in recipients if r]
+    if not recipients:
+        return
+    try:
+        send_mail(subject, body, settings.DEFAULT_FROM_EMAIL, recipients)
+    except Exception:  # noqa: BLE001 - see module docstring
+        logger.exception('order %s: notice "%s" not sent', order.pk, subject)
+
+
+def _sum(order: Order) -> str:
+    return f'{order.amount_tiyin // 100:,}'.replace(',', ' ') + f'.{order.amount_tiyin % 100:02d} сум'
+
+
+def order_paid(order: Order) -> None:
+    _send(
+        f'Оплата заказа №{order.pk} получена',
+        f'Мы получили оплату заказа №{order.pk} на сумму {_sum(order)}.\n\n'
+        'Заказ передан на проверку. Как только администратор его одобрит, '
+        'мы пришлём письмо с данными для входа в кабинет.\n\nOpenCloud',
+        [order.email],
+        order,
+    )
+    _send(
+        f'[OpenCloud] Оплачен заказ №{order.pk} — ждёт решения',
+        f'Заказ №{order.pk}, аккаунт «{order.account_name or "—"}», {order.email}, {_sum(order)}.\n'
+        'Одобрите или отклоните его в админ-панели: раздел «Заказы».',
+        list(settings.ORDER_NOTIFY_EMAILS),
+        order,
+    )
+
+
+def order_approved(order: Order) -> None:
+    _send(
+        f'Заказ №{order.pk} одобрен',
+        f'Ваш заказ №{order.pk} одобрен. Мы готовим облачный аккаунт «{order.account_name}» — '
+        'когда он будет готов, придёт отдельное письмо со ссылкой для входа.\n\nOpenCloud',
+        [order.email],
+        order,
+    )
+
+
+def order_rejected(order: Order) -> None:
+    reason = f'\n\nПричина: {order.reject_reason}' if order.reject_reason else ''
+    _send(
+        f'Заказ №{order.pk} отклонён',
+        f'К сожалению, заказ №{order.pk} отклонён.{reason}\n\n'
+        f'Оплата {_sum(order)} будет возвращена на карту, с которой она была сделана. '
+        'Срок зачисления зависит от банка.\n\nOpenCloud',
+        [order.email],
+        order,
+    )
+
+
+def account_ready(order: Order, *, invited: bool) -> None:
+    login_url = f'{settings.FRONTEND_BASE_URL.rstrip("/")}/login'
+    password_line = (
+        'Чтобы задать пароль, перейдите по ссылке из отдельного письма «Сброс пароля».'
+        if invited
+        else 'Чтобы задать пароль, нажмите «Забыли пароль?» на странице входа.'
+    )
+    _send(
+        'Ваш облачный аккаунт OpenCloud готов',
+        f'Аккаунт создан.\n\n'
+        f'Вход: {login_url}\n'
+        f'Аккаунт: {order.account_name}\n'
+        f'Пользователь: {order.zadara_username}\n\n'
+        f'{password_line}\n\nOpenCloud',
+        [order.email],
+        order,
+    )
+
+
+def provisioning_failed(order: Order) -> None:
+    _send(
+        f'[OpenCloud] Не удалось создать аккаунт по заказу №{order.pk}',
+        f'Заказ №{order.pk}, аккаунт «{order.account_name}».\n'
+        f'Ошибка: {order.provision_error}\n\n'
+        'Исправьте причину и повторите создание в админ-панели (заказ → «Повторить»).',
+        list(settings.ORDER_NOTIFY_EMAILS),
+        order,
+    )
