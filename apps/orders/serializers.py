@@ -79,6 +79,7 @@ def order_payload(order: Order, *, operator: bool = False) -> dict:
                 {
                     'id': applicant.pk,
                     'email': applicant.email,
+                    'kind': applicant.kind,
                     'contactName': applicant.contact_name,
                     'phone': applicant.phone,
                     'legalName': applicant.legal_name,

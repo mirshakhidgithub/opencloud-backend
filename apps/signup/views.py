@@ -79,6 +79,7 @@ def _email(raw) -> str:
 def applicant_payload(applicant: Applicant) -> dict:
     return {
         'email': applicant.email,
+        'kind': applicant.kind,
         'contactName': applicant.contact_name,
         'phone': applicant.phone,
         'legalName': applicant.legal_name,
@@ -167,6 +168,13 @@ class MeView(ApplicantAPIView):
         data = request.data if isinstance(request.data, dict) else {}
         errors: dict[str, str] = {}
 
+        if 'kind' in data:
+            kind = str(data.get('kind') or '')
+            if kind in dict(Applicant.KIND_CHOICES):
+                applicant.kind = kind
+            else:
+                errors['kind'] = 'Either "company" or "individual".'
+
         for key, (field, limit) in TEXT_FIELDS.items():
             if key in data:
                 value = str(data.get(key) or '').strip()
@@ -188,6 +196,21 @@ class MeView(ApplicantAPIView):
                 errors['taxId'] = 'ИНН is 9 digits, ПИНФЛ is 14.'
             else:
                 applicant.tax_id = tax_id
+
+        # Checked on the result, not the request: switching to "individual" with
+        # a company's ИНН already on file must be caught too.
+        if (
+            applicant.is_individual
+            and 'taxId' not in errors
+            and applicant.tax_id
+            and len(applicant.tax_id) != Applicant.PINFL_LENGTH
+        ):
+            errors['taxId'] = 'An individual is identified by ПИНФЛ, 14 digits.'
+
+        # A person has no director; one left over from a company profile would
+        # end up on their contract.
+        if applicant.is_individual:
+            applicant.director = ''
 
         if 'accountName' in data:
             name = str(data.get('accountName') or '').strip().lower()

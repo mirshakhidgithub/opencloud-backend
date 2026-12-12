@@ -245,6 +245,91 @@ def test_an_account_name_another_applicant_holds_is_taken(client, applicant_clie
     assert response.status_code == 400
 
 
+# --- organisation or private person ------------------------------------------
+
+INDIVIDUAL = {
+    'kind': 'individual',
+    'contactName': 'Ali Valiyev',
+    'phone': '+998901234567',
+    'legalName': 'Valiyev Ali Karimovich',
+    'taxId': '52001020303030',
+    'accountName': 'valiyev',
+}
+
+
+def test_an_applicant_is_a_company_unless_they_say_otherwise(client, applicant_client):
+    applicant_client()
+
+    assert client.get(f'{BASE}/me').json()['data']['kind'] == 'company'
+
+
+def test_an_individual_can_order_with_name_and_pinfl(client, applicant_client):
+    applicant_client(profile=False)
+
+    response = client.put(f'{BASE}/me', INDIVIDUAL, content_type='application/json')
+
+    assert response.status_code == 200, response.content
+    data = response.json()['data']
+    assert data['kind'] == 'individual'
+    assert data['missingForOrder'] == []
+
+
+def test_an_individual_needs_a_pinfl_not_an_inn(client, applicant_client):
+    applicant_client(profile=False)
+
+    response = client.put(f'{BASE}/me', {**INDIVIDUAL, 'taxId': '123456789'}, content_type='application/json')
+
+    assert response.status_code == 400
+    assert set(response.json()['error']['details']) == {'taxId'}
+
+
+def test_switching_to_individual_with_a_company_inn_on_file_is_refused(client, applicant_client):
+    applicant = applicant_client()  # a company, ИНН 123456789
+
+    response = client.put(f'{BASE}/me', {'kind': 'individual'}, content_type='application/json')
+
+    assert response.status_code == 400
+    assert 'taxId' in response.json()['error']['details']
+    applicant.refresh_from_db()
+    assert applicant.kind == 'company'
+
+
+def test_an_individual_has_no_director(client, applicant_client):
+    applicant = applicant_client()  # a company, with a director
+
+    response = client.put(
+        f'{BASE}/me', {'kind': 'individual', 'taxId': '52001020303030'}, content_type='application/json'
+    )
+
+    assert response.status_code == 200, response.content
+    applicant.refresh_from_db()
+    assert applicant.director == ''
+
+
+def test_an_unknown_kind_is_refused(client, applicant_client):
+    applicant_client(profile=False)
+
+    response = client.put(f'{BASE}/me', {'kind': 'government'}, content_type='application/json')
+
+    assert response.status_code == 400
+    assert set(response.json()['error']['details']) == {'kind'}
+
+
+def test_an_individual_with_an_inn_on_file_cannot_order(client, applicant_client, priced):
+    # Rows from before the check, or written past the API, still cannot order.
+    applicant = applicant_client(profile=False)
+    Applicant.objects.filter(pk=applicant.pk).update(**{
+        'kind': 'individual', 'contact_name': 'A', 'phone': '+998901234567',
+        'legal_name': 'A', 'tax_id': '123456789', 'account_name': 'aaa',
+    })
+
+    response = client.post(f'{BASE}/orders', PACKAGE, content_type='application/json')
+
+    assert response.status_code == 400
+    assert response.json()['error']['code'] == 'profile_incomplete'
+    assert 'taxId' in response.json()['error']['details']['missing']
+
+
 # --- catalog and quote --------------------------------------------------------
 
 

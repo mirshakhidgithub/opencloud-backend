@@ -13,13 +13,24 @@ from django.db.models import Q
 
 
 class Applicant(models.Model):
+    # A company (or sole trader) gets a contract and invoices; a private person
+    # pays as an individual, under their own name and ПИНФЛ.
+    COMPANY = 'company'
+    INDIVIDUAL = 'individual'
+    KIND_CHOICES = [(COMPANY, 'Организация'), (INDIVIDUAL, 'Физическое лицо')]
+
+    PINFL_LENGTH = 14
+
     email = models.EmailField(unique=True)
+    kind = models.CharField(max_length=16, choices=KIND_CHOICES, default=COMPANY)
 
     contact_name = models.CharField(max_length=255, blank=True, default='')
     phone = models.CharField(max_length=32, blank=True, default='')
 
-    # Who the invoice and the contract are made out to.
+    # Who the invoice and the contract are made out to: the organisation's name,
+    # or, for an individual, their full name.
     legal_name = models.CharField(max_length=255, blank=True, default='')
+    # ИНН (9 digits) or ПИНФЛ (14); an individual has only a ПИНФЛ.
     tax_id = models.CharField('ИНН / ПИНФЛ', max_length=14, blank=True, default='')
     address = models.CharField(max_length=500, blank=True, default='')
     director = models.CharField(max_length=255, blank=True, default='')
@@ -59,5 +70,14 @@ class Applicant(models.Model):
     def is_anonymous(self) -> bool:
         return False
 
+    @property
+    def is_individual(self) -> bool:
+        return self.kind == self.INDIVIDUAL
+
     def missing_for_order(self) -> list[str]:
-        return [field for field in self.REQUIRED_FOR_ORDER if not getattr(self, field)]
+        missing = [field for field in self.REQUIRED_FOR_ORDER if not getattr(self, field)]
+        # An individual's ИНН will not do: the receipt is made out to the person.
+        if self.is_individual and self.tax_id and len(self.tax_id) != self.PINFL_LENGTH:
+            missing.append('tax_id')
+
+        return missing
