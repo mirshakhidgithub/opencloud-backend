@@ -20,16 +20,16 @@ from .exceptions import PaylovError
 UZS = 860
 
 
-def return_url(order_id: int) -> str:
+def return_url(order_id: int, base: str | None = None) -> str:
     """Where the customer lands after paying. Says which order, nothing more:
     the page has to ask the backend whether the money actually arrived."""
-    base = settings.PAYLOV_RETURN_URL
+    base = base or settings.PAYLOV_RETURN_URL
     separator = '&' if '?' in base else '?'
 
     return f'{base}{separator}order={order_id}'
 
 
-def payment_url(order_id: int, amount_tiyin: int, *, currency: int = UZS) -> str:
+def payment_url(order_id: int, amount_tiyin: int, *, currency: int = UZS, return_to: str | None = None) -> str:
     merchant_id = settings.PAYLOV_MERCHANT_ID
     if not merchant_id:
         raise PaylovError('not_configured', 'PAYLOV_MERCHANT_ID is not set')
@@ -44,7 +44,7 @@ def payment_url(order_id: int, amount_tiyin: int, *, currency: int = UZS) -> str
         ('amount_in_tiyin', 'True'),
         ('currency_id', currency),
         ('account.order_id', order_id),
-        ('return_url', return_url(order_id)),
+        ('return_url', return_url(order_id, return_to)),
     ]
     encoded = base64.b64encode(urlencode(params).encode()).decode()
 

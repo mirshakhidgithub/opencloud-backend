@@ -7,7 +7,7 @@ string for display. No floats: they would round a tiyin away sooner or later.
 from apps.billing.models import Resource
 
 from . import quotas
-from .models import Order, Payment
+from .models import Order, Payment, Subscription
 
 
 def money(tiyin: int) -> str:
@@ -40,6 +40,9 @@ def order_payload(order: Order, *, operator: bool = False) -> dict:
     data = {
         'id': order.pk,
         'status': order.status,
+        'kind': order.kind,
+        'method': order.method,
+        'subscriptionId': order.subscription_id,
         'accountName': order.account_name,
         'months': order.months,
         'items': order.items,
@@ -108,5 +111,31 @@ def order_payload(order: Order, *, operator: bool = False) -> dict:
             ),
         }
     )
+
+    return data
+
+
+def subscription_payload(subscription: Subscription, *, operator: bool = False) -> dict:
+    from .subscriptions import days_left
+
+    applicant = subscription.applicant
+    data = {
+        'id': subscription.pk,
+        'accountName': subscription.account_name,
+        'customerKind': applicant.kind,
+        'limits': subscription.limits,
+        'paidUntil': _at(subscription.paid_until),
+        'daysLeft': days_left(subscription),
+        'overdue': subscription.is_overdue,
+    }
+    if operator:
+        data.update(
+            {
+                'email': subscription.email,
+                'legalName': applicant.legal_name or None,
+                'originOrderId': subscription.origin_id,
+                'createdAt': _at(subscription.created_at),
+            }
+        )
 
     return data

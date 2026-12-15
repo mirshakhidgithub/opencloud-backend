@@ -47,6 +47,8 @@ def _locked(order_id: int) -> Order:
 
 
 def _expect_paid(order: Order) -> None:
+    if order.kind != Order.SIGNUP:
+        raise ReviewError('not_a_signup', 'Only a sign-up order is reviewed; a renewal applies itself once paid.')
     if order.status != Order.PAID:
         raise ReviewError('invalid_state', f'Only a paid order can be decided on; this one is "{order.status}".')
 

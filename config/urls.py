@@ -24,6 +24,7 @@ urlpatterns = [
     path('api/v1/user/', include('apps.quotas.urls')),
     path('api/v1/user/', include('apps.monitoring.urls')),
     path('api/v1/user/', include('apps.billing.urls')),
+    path('api/v1/user/', include('apps.orders.user_urls')),
     path('api/v1/admin/', include('apps.admin_api.urls')),
     path('api/v1/admin/', include('apps.billing.admin_urls')),
     # Paylov's server-to-server callback. Cabinet process only: it is reached

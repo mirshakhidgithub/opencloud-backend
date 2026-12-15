@@ -10,6 +10,7 @@ import logging
 
 from django.conf import settings
 from django.core.mail import send_mail
+from django.utils import timezone
 
 from .models import Order
 
@@ -109,4 +110,66 @@ def elastic_ips_over(order: Order, *, used: int, paid: int) -> None:
         'Свяжитесь с клиентом: пусть освободит лишние адреса или докупит их.',
         list(settings.ORDER_NOTIFY_EMAILS),
         order,
+    )
+
+
+# -- Paid time --------------------------------------------------------------- #
+
+
+def _date(moment) -> str:
+    from .subscriptions import LOCAL
+
+    return timezone.localtime(moment, LOCAL).strftime('%d.%m.%Y')
+
+
+def _billing_url() -> str:
+    return f'{settings.FRONTEND_BASE_URL.rstrip("/")}/console/billing'
+
+
+def renewal_applied(order: Order, subscription, *, was_overdue: bool) -> None:
+    debt = ' Задолженность за прошедшие дни погашена.' if was_overdue else ''
+    _send(
+        f'Оплата {_sum(order)} получена — аккаунт «{subscription.account_name}» оплачен до {_date(subscription.paid_until)}',
+        f'Мы получили оплату заказа №{order.pk} на сумму {_sum(order)} за {order.months} мес.{debt}\n\n'
+        f'Аккаунт «{subscription.account_name}» оплачен до {_date(subscription.paid_until)}.\n\nOpenCloud',
+        [subscription.email],
+        order,
+    )
+    _send(
+        f'[OpenCloud] «{subscription.account_name}» продлил на {order.months} мес. — {_sum(order)}',
+        f'Заказ №{order.pk} ({order.get_method_display()}), аккаунт «{subscription.account_name}».\n'
+        f'Оплачено до {_date(subscription.paid_until)}.{debt}',
+        list(settings.ORDER_NOTIFY_EMAILS),
+        order,
+    )
+
+
+def subscription_ending(subscription, *, days: int) -> None:
+    when = 'сегодня' if days == 0 else f'через {days} дн. ({_date(subscription.paid_until)})'
+    _send(
+        f'Оплаченный период аккаунта «{subscription.account_name}» заканчивается {when}',
+        f'Аккаунт «{subscription.account_name}» оплачен до {_date(subscription.paid_until)}.\n\n'
+        f'Продлить можно в кабинете: {_billing_url()}\n\nOpenCloud',
+        [subscription.email],
+        subscription.origin,
+    )
+
+
+def subscription_lapsed(subscription) -> None:
+    applicant = subscription.applicant
+    _send(
+        f'Аккаунт «{subscription.account_name}» не оплачен',
+        f'Оплаченный период аккаунта «{subscription.account_name}» закончился {_date(subscription.paid_until)}. '
+        'Пока аккаунт работает, но время с этой даты идёт в долг.\n\n'
+        f'Оплатить можно в кабинете: {_billing_url()}\n\nOpenCloud',
+        [subscription.email],
+        subscription.origin,
+    )
+    kind = 'физлицо' if applicant.is_individual else 'организация'
+    _send(
+        f'[OpenCloud] «{subscription.account_name}» не продлён ({kind})',
+        f'Аккаунт «{subscription.account_name}» ({kind}, {subscription.email}) оплачен до '
+        f'{_date(subscription.paid_until)} и не продлён.',
+        list(settings.ORDER_NOTIFY_EMAILS),
+        subscription.origin,
     )

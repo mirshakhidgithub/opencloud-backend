@@ -8,6 +8,10 @@ Orders waiting for an operator (`/api/v1/platform/orders*`).
     POST orders/<id>/provision        OWNER/OPS — retry a failed account creation
     POST payments/<id>/refund         OWNER/OPS/FINANCE — duplicates, or a
                                       rejected order's refund that failed
+    POST orders/<id>/transfer-received {reference}
+                                      OWNER/FINANCE — a renewal paid by bank
+                                      transfer; applies it to the subscription
+    GET  subscriptions?overdue=1      self-service accounts and their paid time
 
 Every decision lands in the action log, failures included.
 """
@@ -17,14 +21,14 @@ from rest_framework.response import Response
 
 from apps.common.exceptions import AppError
 from apps.common.pagination import EnvelopePagination
-from apps.orders import review
-from apps.orders.models import Order
-from apps.orders.serializers import order_payload, payment_payload
+from apps.orders import review, subscriptions
+from apps.orders.models import Order, Subscription
+from apps.orders.serializers import order_payload, payment_payload, subscription_payload
 
 from . import services
 from .authentication import PlatformAPIView
 from .models import AdminAction
-from .permissions import CanWriteOrBill, CanWritePlatform, IsPlatformAdmin
+from .permissions import CanWriteBilling, CanWriteOrBill, CanWritePlatform, IsPlatformAdmin
 
 
 def _orders():
@@ -53,6 +57,8 @@ class OrdersView(PlatformAPIView):
 
         if status := params.get('status'):
             qs = qs.filter(status=status)
+        if kind := params.get('kind'):
+            qs = qs.filter(kind=kind)
         if search := (params.get('q') or '').strip():
             qs = qs.filter(
                 Q(email__icontains=search)
@@ -153,3 +159,51 @@ class OrderProvisionView(PlatformAPIView):
         )
 
         return Response({'data': order_payload(_orders().get(pk=order.pk), operator=True)}, status=202)
+
+
+class OrderTransferReceivedView(PlatformAPIView):
+    permission_classes = [CanWriteBilling]
+
+    def post(self, request, order_id: int):
+        reference = request.data.get('reference') if isinstance(request.data, dict) else ''
+        try:
+            order = subscriptions.mark_transfer_received(order_id, request.user.email, str(reference or ''))
+        except subscriptions.SubscriptionError as err:
+            services.record(
+                request,
+                'order.transfer_received',
+                target_type='order',
+                target_id=str(order_id),
+                outcome=AdminAction.FAILURE,
+                error_code=err.code,
+            )
+            raise AppError(message=err.message, code=err.code, status_code=err.status_code)
+
+        services.record(
+            request,
+            'order.transfer_received',
+            target_type='order',
+            target_id=str(order.pk),
+            target_account=order.account_name,
+            detail={'reference': str(reference).strip(), 'amountTiyin': order.amount_tiyin},
+        )
+
+        return Response({'data': order_payload(_orders().get(pk=order.pk), operator=True)})
+
+
+class SubscriptionsView(PlatformAPIView):
+    permission_classes = [IsPlatformAdmin]
+
+    def get(self, request):
+        from django.utils import timezone
+
+        qs = Subscription.objects.select_related('applicant', 'origin')
+        if request.query_params.get('overdue') in ('1', 'true'):
+            qs = qs.filter(paid_until__lte=timezone.now())
+        if search := (request.query_params.get('q') or '').strip():
+            qs = qs.filter(Q(account_name__icontains=search) | Q(applicant__email__icontains=search))
+
+        paginator = EnvelopePagination()
+        page = paginator.paginate_queryset(qs, request, view=self)
+
+        return paginator.get_paginated_response([subscription_payload(s, operator=True) for s in page])

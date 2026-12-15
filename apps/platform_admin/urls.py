@@ -20,9 +20,11 @@ from .order_views import (
     OrderApproveView,
     OrderDetailView,
     OrderProvisionView,
+    OrderTransferReceivedView,
     OrderRejectView,
     OrdersView,
     PaymentRefundView,
+    SubscriptionsView,
 )
 from .views import (
     AccountDetailView,
@@ -63,5 +65,11 @@ urlpatterns = [
     path('orders/<int:order_id>/approve', OrderApproveView.as_view(), name='platform-order-approve'),
     path('orders/<int:order_id>/reject', OrderRejectView.as_view(), name='platform-order-reject'),
     path('orders/<int:order_id>/provision', OrderProvisionView.as_view(), name='platform-order-provision'),
+    path(
+        'orders/<int:order_id>/transfer-received',
+        OrderTransferReceivedView.as_view(),
+        name='platform-order-transfer-received',
+    ),
+    path('subscriptions', SubscriptionsView.as_view(), name='platform-subscriptions'),
     path('payments/<int:payment_id>/refund', PaymentRefundView.as_view(), name='platform-payment-refund'),
 ]

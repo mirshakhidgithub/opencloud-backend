@@ -91,7 +91,10 @@ def payment_url(order: Order) -> str:
     if not order.is_payable:
         raise ValueError('This order can no longer be paid.')
 
-    return checkout.payment_url(order.pk, order.amount_tiyin, currency=order.currency)
+    # A renewal is paid from the console, and goes back there.
+    return_to = settings.PAYLOV_RENEWAL_RETURN_URL if order.kind == Order.RENEWAL else None
+
+    return checkout.payment_url(order.pk, order.amount_tiyin, currency=order.currency, return_to=return_to)
 
 
 def expire_orders() -> int:
@@ -252,8 +255,12 @@ def perform(params: dict) -> Answer:
                 order.save(update_fields=['status', 'paid_at'])
                 logger.info('paylov perform: order %s paid, transaction %s', order.pk, transaction_id)
                 # After commit: a notice about a payment that then rolled back
-                # would be worse than none.
-                transaction.on_commit(lambda: notify.order_paid(order))
+                # would be worse than none. A renewal needs no operator: it is
+                # confirmed with Paylov and applied by the worker.
+                if order.kind == Order.RENEWAL:
+                    transaction.on_commit(lambda: _enqueue_settlement(order.pk))
+                else:
+                    transaction.on_commit(lambda: notify.order_paid(order))
     except IntegrityError:
         # The same transaction inserted concurrently by a retry that won the race.
         if Payment.objects.filter(provider=Payment.PAYLOV, transaction_id=transaction_id, order_id=order_id).exists():
@@ -261,6 +268,12 @@ def perform(params: dict) -> Answer:
         raise
 
     return _ok()
+
+
+def _enqueue_settlement(order_id: int) -> None:
+    from .tasks import settle_renewal
+
+    settle_renewal.delay(order_id)
 
 
 def cancel(params: dict) -> Answer:

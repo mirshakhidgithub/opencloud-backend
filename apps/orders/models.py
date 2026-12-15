@@ -13,6 +13,12 @@ is then created in the cloud) or rejects (the money goes back).
                       │         ├─> rejected            (payments refunded)
                       │         └─> payment_cancelled   (reversed at Paylov)
                       └─> expired ──> paid               (a late `perform`)
+
+That is the first order, the one that creates the account (`kind` signup).
+After it the account has a `Subscription`: what it has paid for, and until
+when. Every later payment is an order too — a renewal — that nobody reviews:
+
+    awaiting_payment ──> paid ──> applied   (the subscription is extended)
 """
 
 from django.db import models
@@ -36,6 +42,8 @@ class Order(models.Model):
     PROVISIONING = 'provisioning'
     ACTIVE = 'active'
     PROVISION_FAILED = 'provision_failed'
+    # A renewal whose money is confirmed and whose period is on the subscription.
+    APPLIED = 'applied'
 
     STATUS_CHOICES = [
         (AWAITING_PAYMENT, 'Awaiting payment'),
@@ -47,9 +55,27 @@ class Order(models.Model):
         (PROVISIONING, 'Provisioning'),
         (ACTIVE, 'Active'),
         (PROVISION_FAILED, 'Provisioning failed'),
+        (APPLIED, 'Applied'),
     ]
 
+    # What the order is for.
+    SIGNUP = 'signup'
+    RENEWAL = 'renewal'
+    KIND_CHOICES = [(SIGNUP, 'Sign-up'), (RENEWAL, 'Renewal')]
+
+    # How it is paid. A bank transfer is confirmed by an operator by hand.
+    CARD = 'card'
+    BANK = 'bank'
+    METHOD_CHOICES = [(CARD, 'Card (Paylov)'), (BANK, 'Bank transfer')]
+
     status = models.CharField(max_length=32, choices=STATUS_CHOICES, default=AWAITING_PAYMENT, db_index=True)
+    kind = models.CharField(max_length=16, choices=KIND_CHOICES, default=SIGNUP, db_index=True)
+    method = models.CharField(max_length=8, choices=METHOD_CHOICES, default=CARD)
+    # The account a renewal pays for. Null on a sign-up order: its account does
+    # not exist yet (it gets one when provisioned — `Subscription.origin`).
+    subscription = models.ForeignKey(
+        'orders.Subscription', null=True, blank=True, related_name='orders', on_delete=models.PROTECT
+    )
 
     # Null only for orders made by hand (`manage.py paylov test-order`).
     applicant = models.ForeignKey(
@@ -123,6 +149,8 @@ class Payment(models.Model):
     """
 
     PAYLOV = 'paylov'
+    # A bank transfer an operator saw arrive (`subscriptions.mark_transfer_received`).
+    BANK = 'bank'
 
     order = models.ForeignKey(Order, related_name='payments', on_delete=models.PROTECT)
     provider = models.CharField(max_length=32, default=PAYLOV)
@@ -160,3 +188,44 @@ class Payment(models.Model):
 
     def __str__(self):
         return f'{self.provider}:{self.transaction_id} → order #{self.order_id}'
+
+
+class Subscription(models.Model):
+    """A self-service account after its first order: the limits it pays for
+    each month, and the moment its paid time runs out.
+
+    `paid_until` only moves forward, and always from where it stood: a renewal
+    paid late still pays for the days since it lapsed (they were used), so the
+    debt is settled before any new time is bought.
+    """
+
+    # The order that created the account.
+    origin = models.OneToOneField(Order, related_name='created_subscription', on_delete=models.PROTECT)
+    applicant = models.ForeignKey('signup.Applicant', related_name='subscriptions', on_delete=models.PROTECT)
+    account_name = models.CharField(max_length=64, unique=True)
+    zadara_domain_id = models.CharField(max_length=64, unique=True)
+
+    # resource → quantity per month, as `orders.quotas.package` reads an order.
+    limits = models.JSONField(default=dict)
+    paid_until = models.DateTimeField()
+
+    # The last reminder sent, as "<paid_until date>:<stage>", so a daily run
+    # sends each one once.
+    last_reminder = models.CharField(max_length=32, blank=True, default='')
+
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'subscriptions'
+        ordering = ['paid_until']
+
+    def __str__(self):
+        return f'{self.account_name} (paid until {self.paid_until:%Y-%m-%d})'
+
+    @property
+    def is_overdue(self) -> bool:
+        return self.paid_until <= timezone.now()
+
+    @property
+    def email(self) -> str:
+        return self.applicant.email or self.origin.email

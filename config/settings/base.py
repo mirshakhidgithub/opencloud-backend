@@ -193,6 +193,12 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'orders.sync_quotas',
         'schedule': crontab(minute='*/15'),
     },
+    # Paid time running out: 7 and 3 days before, the last day, once lapsed.
+    # 04:00 UTC is 09:00 in Tashkent.
+    'subscription-reminders': {
+        'task': 'orders.subscription_reminders',
+        'schedule': crontab(hour=4, minute=0),
+    },
 }
 
 # --------------------------------------------------------------------------- #
@@ -414,6 +420,14 @@ ORDER_NOTIFY_EMAILS = env.list('ORDER_NOTIFY_EMAILS', default=[])
 # How long an unpaid order can still be paid. The amount is fixed when the order
 # is created; a price change must not reach an order someone is paying for.
 ORDER_PAYMENT_TTL_MINUTES = env.int('ORDER_PAYMENT_TTL_MINUTES', default=60)
+# Where a renewal paid by card returns: the console's billing page.
+PAYLOV_RENEWAL_RETURN_URL = env(
+    'PAYLOV_RENEWAL_RETURN_URL', default=f'{FRONTEND_BASE_URL.rstrip("/")}/console/billing'
+)
+# How long a renewal invoiced for bank transfer stays payable, in days.
+BANK_TRANSFER_DAYS = env.int('BANK_TRANSFER_DAYS', default=10)
+# Our bank details, printed on a transfer invoice in the cabinet (plain text).
+BANK_DETAILS = env('BANK_DETAILS', default='')
 
 # --------------------------------------------------------------------------- #
 # I18N / static

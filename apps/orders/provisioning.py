@@ -37,7 +37,7 @@ from apps.integrations.zadara import resources, service
 from apps.billing.models import Resource
 from apps.integrations.zadara.exceptions import ZadaraError
 
-from . import notify, quotas
+from . import notify, quotas, subscriptions
 from .models import Order
 
 logger = logging.getLogger('provisioning')
@@ -237,6 +237,7 @@ def provision(order_id: int) -> Order | None:
 
     _save(order, status=Order.ACTIVE, provision_step='done', provisioned_at=timezone.now())
     logger.info('order %s: account "%s" is active', order.pk, order.account_name)
+    subscriptions.create_for(order)
 
     invited = _invite(order)
     notify.account_ready(order, invited=invited)

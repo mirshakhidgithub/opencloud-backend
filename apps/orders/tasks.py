@@ -7,7 +7,7 @@ from celery import shared_task
 from apps.integrations.paylov import client as paylov
 from apps.integrations.paylov.exceptions import PaylovError
 
-from . import provisioning, services
+from . import provisioning, services, subscriptions
 
 logger = logging.getLogger('payments')
 
@@ -32,7 +32,22 @@ def verify_payments() -> dict:
             failed += 1
             logger.warning('paylov verify: transaction %s: %s', payment.transaction_id, err.code)
 
-    return {'expired': expired, 'verified': verified, 'failed': failed}
+    # Renewals whose confirmation did not go through right after the callback.
+    renewed = sum(1 for order_id in list(subscriptions.renewals_to_settle()[:BATCH]) if subscriptions.settle(order_id))
+
+    return {'expired': expired, 'verified': verified, 'failed': failed, 'renewed': renewed}
+
+
+@shared_task(name='orders.settle_renewal')
+def settle_renewal(order_id: int) -> str | None:
+    order = subscriptions.settle(order_id)
+
+    return order.status if order else None
+
+
+@shared_task(name='orders.subscription_reminders')
+def subscription_reminders() -> dict:
+    return subscriptions.send_reminders()
 
 
 @shared_task(name='orders.provision')
