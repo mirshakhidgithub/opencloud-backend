@@ -48,10 +48,17 @@ class SubscriptionView(APIView):
         if subscription is None:
             return Response({'data': None})
 
+        # Each term priced as the order would be, so the figure on the button
+        # is the figure Paylov is asked for — no multiplying on the page.
         try:
             monthly = subscriptions.quote(subscription, 1)
+            prices = [
+                {'months': months, 'total': q['total'], 'amountTiyin': q['amountTiyin']}
+                for months in pricing.TERMS
+                for q in [subscriptions.quote(subscription, months)]
+            ]
         except pricing.QuoteError:
-            monthly = None
+            monthly, prices = None, []
 
         renewals = subscription.orders.filter(kind=Order.RENEWAL).order_by('-created_at')[:20]
 
@@ -61,6 +68,7 @@ class SubscriptionView(APIView):
                     **subscription_payload(subscription),
                     'monthly': monthly,
                     'terms': list(pricing.TERMS),
+                    'prices': prices,
                     'orders': [order_payload(o) for o in renewals],
                     'bankDetails': settings.BANK_DETAILS if not subscription.applicant.is_individual else None,
                 }

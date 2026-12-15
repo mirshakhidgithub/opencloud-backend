@@ -141,6 +141,9 @@ def test_the_client_sees_their_paid_time(client, signed_in, subscription):
     assert data['overdue'] is False
     assert data['monthly']['amountTiyin'] == pricing.quote(LIMITS, 1)['amountTiyin']
     assert data['terms'] == [1, 3, 6, 12]
+    assert [(p['months'], p['amountTiyin']) for p in data['prices']] == [
+        (m, pricing.quote(LIMITS, m)['amountTiyin']) for m in (1, 3, 6, 12)
+    ]
     assert data['bankDetails'] is None   # a private person pays by card
 
 
