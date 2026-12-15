@@ -32,7 +32,7 @@ from apps.integrations.zadara import resources as zadara_resources
 
 from . import invoices as invoice_engine
 from . import rates as rate_engine
-from .models import BillingProfile, Invoice, Resource, Tariff, TariffRate, UsageSnapshot
+from .models import BillingProfile, Invoice, Resource, Tariff, UsageSnapshot
 
 RUNNING = ('active', 'running')
 
@@ -348,11 +348,10 @@ class AdminUsageExportView(APIView):
 class AdminTariffView(APIView):
     """
     GET /api/v1/admin/tariffs — the price list this account is billed by.
-    PUT /api/v1/admin/tariffs — set its rates.
 
-    An administrator edits their OWN account's list. Editing the shared default
-    is deliberately not possible here: one account's admin must not be able to
-    change what every other account pays.
+    Read-only: the client's administrator sees their prices but never sets
+    them — neither the shared default nor an account's own list. Operators
+    set both in the panel.
     """
 
     permission_classes = [IsAdmin]
@@ -393,53 +392,12 @@ class AdminTariffView(APIView):
         )
 
     def put(self, request):
-        account, _ = account_domain(request)
-
-        payload = request.data if isinstance(request.data, dict) else {}
-        currency = str(payload.get('currency') or 'UZS').strip()[:8]
-        submitted = payload.get('rates')
-        if not isinstance(submitted, dict):
-            raise AppError(
-                message='rates must be an object of resource → price per month',
-                code='invalid_request',
-                status_code=400,
-            )
-
-        unknown = set(submitted) - {resource.value for resource in Resource}
-        if unknown:
-            raise AppError(
-                message=f'Unknown resources: {", ".join(sorted(unknown))}',
-                code='invalid_request',
-                status_code=400,
-            )
-
-        prices = {}
-        for resource, value in submitted.items():
-            try:
-                price = float(value)
-            except (TypeError, ValueError):
-                raise AppError(message=f'Price for {resource} is not a number', code='invalid_request', status_code=400)
-
-            if price < 0:
-                raise AppError(message=f'Price for {resource} is negative', code='invalid_request', status_code=400)
-
-            prices[resource] = price
-
-        tariff, _created = Tariff.objects.update_or_create(
-            account=account,
-            defaults={'name': f'{account} price list', 'currency': currency, 'is_active': True},
+        # Prices are ours to set, in the operators' panel (`platform_admin`):
+        # an account's own list replaces the default entirely, so a client who
+        # could write it could bill themselves at zero.
+        raise AppError(
+            message='Prices are set by OpenCloud.', code='prices_read_only', status_code=403
         )
-
-        for resource, price in prices.items():
-            TariffRate.objects.update_or_create(
-                tariff=tariff, resource=resource, defaults={'price_per_month': price}
-            )
-
-        # A resource left out of the payload is cleared rather than kept: an
-        # editor that silently preserves an old price is how stale bills happen.
-        TariffRate.objects.filter(tariff=tariff).exclude(resource__in=prices).delete()
-
-        return self.get(request)
 
 
 class AdminUsageHistoryView(APIView):
