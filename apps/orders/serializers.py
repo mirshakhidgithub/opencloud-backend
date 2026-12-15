@@ -46,6 +46,8 @@ def order_payload(order: Order, *, operator: bool = False) -> dict:
         'accountName': order.account_name,
         'months': order.months,
         'items': order.items,
+        # An upgrade's limits before and after (`from`, `to`); a renewal's `limits`.
+        'change': {k: v for k, v in (order.basis or {}).items() if k in ('from', 'to', 'limits')} or None,
         'amountTiyin': order.amount_tiyin,
         'amount': money(order.amount_tiyin),
         'currency': order.currency,
@@ -81,7 +83,7 @@ def order_payload(order: Order, *, operator: bool = False) -> dict:
                 'userId': order.zadara_user_id or None,
                 'quotaLimits': order.quota_limits or {},
                 'elasticIps': {
-                    'paid': quotas.package(order).get(Resource.ELASTIC_IP.value, 0),
+                    'paid': quotas.paid(order).get(Resource.ELASTIC_IP.value, 0),
                     'used': order.elastic_ips_used,
                 },
             },
@@ -127,6 +129,8 @@ def subscription_payload(subscription: Subscription, *, operator: bool = False) 
         'paidUntil': _at(subscription.paid_until),
         'daysLeft': days_left(subscription),
         'overdue': subscription.is_overdue,
+        'pendingLimits': subscription.pending_limits or None,
+        'pendingFrom': _at(subscription.pending_from),
     }
     if operator:
         data.update(

@@ -42,8 +42,11 @@ class Order(models.Model):
     PROVISIONING = 'provisioning'
     ACTIVE = 'active'
     PROVISION_FAILED = 'provision_failed'
-    # A renewal whose money is confirmed and whose period is on the subscription.
+    # A renewal or upgrade whose money is confirmed and on the subscription.
     APPLIED = 'applied'
+    # Paid, but the subscription moved since it was priced (another order went
+    # through first), so it is not applied: an operator applies or refunds it.
+    HELD = 'held'
 
     STATUS_CHOICES = [
         (AWAITING_PAYMENT, 'Awaiting payment'),
@@ -56,12 +59,17 @@ class Order(models.Model):
         (ACTIVE, 'Active'),
         (PROVISION_FAILED, 'Provisioning failed'),
         (APPLIED, 'Applied'),
+        (HELD, 'Held for an operator'),
     ]
 
     # What the order is for.
     SIGNUP = 'signup'
     RENEWAL = 'renewal'
-    KIND_CHOICES = [(SIGNUP, 'Sign-up'), (RENEWAL, 'Renewal')]
+    # More of some resource for the rest of the paid period, at its prorated price.
+    UPGRADE = 'upgrade'
+    KIND_CHOICES = [(SIGNUP, 'Sign-up'), (RENEWAL, 'Renewal'), (UPGRADE, 'Upgrade')]
+    # Orders that pay into an existing subscription.
+    PAID_TIME_KINDS = (RENEWAL, UPGRADE)
 
     # How it is paid. A bank transfer is confirmed by an operator by hand.
     CARD = 'card'
@@ -92,6 +100,10 @@ class Order(models.Model):
     # The package as ordered — resource → quantity, with the prices used —
     # kept verbatim so the order still says what was bought after a tariff edit.
     items = models.JSONField(default=list, blank=True)
+    # What a renewal or upgrade was priced against — the subscription as it
+    # stood — and, once applied, what applying it changed, so a reversal can
+    # undo exactly that (`subscriptions.apply`, `subscriptions.reverse`).
+    basis = models.JSONField(default=dict, blank=True)
 
     # Integers in tiyin (1/100 sum). Money never passes through a float here.
     amount_tiyin = models.PositiveBigIntegerField()
@@ -208,6 +220,12 @@ class Subscription(models.Model):
     # resource → quantity per month, as `orders.quotas.package` reads an order.
     limits = models.JSONField(default=dict)
     paid_until = models.DateTimeField()
+
+    # A downgrade the client asked for: these limits from `pending_from` (the
+    # end of the period already paid at the current ones). Renewals are priced
+    # at them. Empty when none is scheduled.
+    pending_limits = models.JSONField(default=dict, blank=True)
+    pending_from = models.DateTimeField(null=True, blank=True)
 
     # The last reminder sent, as "<paid_until date>:<stage>", so a daily run
     # sends each one once.

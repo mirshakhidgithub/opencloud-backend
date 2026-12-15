@@ -50,6 +50,18 @@ def subscription_reminders() -> dict:
     return subscriptions.send_reminders()
 
 
+@shared_task(name='orders.subscription_downgrades')
+def subscription_downgrades() -> dict:
+    return {'downgraded': subscriptions.apply_due_downgrades()}
+
+
+@shared_task(name='orders.sync_account_quotas', autoretry_for=(Exception,), retry_backoff=60, max_retries=5)
+def sync_account_quotas(order_id: int) -> dict | None:
+    """One account's quotas after its paid limits changed. Retried: an upgrade
+    that is paid for must reach the cloud; the 15-minute sweep is the backstop."""
+    return provisioning.sync_account(order_id)
+
+
 @shared_task(name='orders.provision')
 def provision_order(order_id: int) -> str | None:
     """Create an approved order's account in the cloud. Safe to run twice:

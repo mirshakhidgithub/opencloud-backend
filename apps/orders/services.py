@@ -92,7 +92,7 @@ def payment_url(order: Order) -> str:
         raise ValueError('This order can no longer be paid.')
 
     # A renewal is paid from the console, and goes back there.
-    return_to = settings.PAYLOV_RENEWAL_RETURN_URL if order.kind == Order.RENEWAL else None
+    return_to = settings.PAYLOV_RENEWAL_RETURN_URL if order.kind in Order.PAID_TIME_KINDS else None
 
     return checkout.payment_url(order.pk, order.amount_tiyin, currency=order.currency, return_to=return_to)
 
@@ -257,7 +257,7 @@ def perform(params: dict) -> Answer:
                 # After commit: a notice about a payment that then rolled back
                 # would be worse than none. A renewal needs no operator: it is
                 # confirmed with Paylov and applied by the worker.
-                if order.kind == Order.RENEWAL:
+                if order.kind in Order.PAID_TIME_KINDS:
                     transaction.on_commit(lambda: _enqueue_settlement(order.pk))
                 else:
                     transaction.on_commit(lambda: notify.order_paid(order))
@@ -310,9 +310,13 @@ def cancel(params: dict) -> Answer:
 
         live = order.payments.filter(cancelled_at__isnull=True).order_by('performed_at')
         if not live.exists():
-            if order.status == Order.PAID:
+            if order.status in (Order.PAID, Order.HELD):
                 order.status = Order.PAYMENT_CANCELLED
                 order.save(update_fields=['status'])
+            elif order.status == Order.APPLIED:
+                from . import subscriptions
+
+                subscriptions.reverse(order)
         elif not payment.is_duplicate:
             # The payment that settled the order is gone but a duplicate is still
             # held: that one now pays for the order instead of awaiting a refund.

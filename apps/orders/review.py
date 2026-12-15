@@ -175,11 +175,20 @@ def refund_by_operator(payment_id: int) -> Payment:
         raise ReviewError('not_found', 'No such payment.', 404)
     if payment.cancelled_at:
         raise ReviewError('already_refunded', 'This payment has already been given back.')
-    if not (payment.is_duplicate or payment.order.status == Order.REJECTED):
-        raise ReviewError('refund_not_allowed', 'Only a duplicate payment, or one on a rejected order, is refunded here.')
+    if not (payment.is_duplicate or payment.order.status in (Order.REJECTED, Order.HELD)):
+        raise ReviewError(
+            'refund_not_allowed', 'Only a duplicate payment, or one on a rejected or held order, is refunded here.'
+        )
+    if payment.provider != Payment.PAYLOV:
+        raise ReviewError('refund_not_allowed', 'A bank transfer is given back by the bank, not from here.')
 
     payment = refund(payment)
     if not payment.cancelled_at:
         raise ReviewError('refund_failed', f'Paylov refused the refund ({payment.refund_error}).', 502)
+
+    order = payment.order
+    if order.status == Order.HELD and not order.payments.filter(cancelled_at__isnull=True).exists():
+        order.status = Order.PAYMENT_CANCELLED
+        order.save(update_fields=['status'])
 
     return payment

@@ -199,6 +199,11 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'orders.subscription_reminders',
         'schedule': crontab(hour=4, minute=0),
     },
+    # Scheduled downgrades whose date has come: the limits drop, then the quotas.
+    'subscription-downgrades': {
+        'task': 'orders.subscription_downgrades',
+        'schedule': crontab(minute=7),
+    },
 }
 
 # --------------------------------------------------------------------------- #

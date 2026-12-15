@@ -173,3 +173,80 @@ def subscription_lapsed(subscription) -> None:
         list(settings.ORDER_NOTIFY_EMAILS),
         subscription.origin,
     )
+
+
+# -- Changing the limits ----------------------------------------------------- #
+
+_UNITS = {'vcpu': 'vCPU', 'ram_gb': 'ГБ ОЗУ', 'ssd_gb': 'ГБ SSD', 'hdd_gb': 'ГБ HDD', 'elastic_ip': 'Elastic IP'}
+
+
+def _limits(limits: dict) -> str:
+    return ', '.join(f'{limits[key]} {label}' for key, label in _UNITS.items() if limits.get(key)) or '—'
+
+
+def upgrade_applied(subscription, previous: dict) -> None:
+    _send(
+        f'Лимиты аккаунта «{subscription.account_name}» увеличены',
+        f'Оплата получена, лимиты аккаунта «{subscription.account_name}» увеличены.\n\n'
+        f'Было: {_limits(previous)}\nСтало: {_limits(subscription.limits)}\n\n'
+        f'Аккаунт оплачен до {_date(subscription.paid_until)}.\n\nOpenCloud',
+        [subscription.email],
+        subscription.origin,
+    )
+    _send(
+        f'[OpenCloud] «{subscription.account_name}» увеличил лимиты',
+        f'Было: {_limits(previous)}\nСтало: {_limits(subscription.limits)}',
+        list(settings.ORDER_NOTIFY_EMAILS),
+        subscription.origin,
+    )
+
+
+def downgrade_scheduled(subscription) -> None:
+    _send(
+        f'Уменьшение лимитов аккаунта «{subscription.account_name}» запланировано',
+        f'С {_date(subscription.pending_from)} лимиты аккаунта «{subscription.account_name}» станут такими:\n'
+        f'{_limits(subscription.pending_limits)}\n\n'
+        'Продление уже считается по новым лимитам. До этой даты всё работает как сейчас. '
+        f'Передумали — отмените в кабинете: {_billing_url()}\n\nOpenCloud',
+        [subscription.email],
+        subscription.origin,
+    )
+
+
+def downgrade_applied(subscription, previous: dict) -> None:
+    _send(
+        f'Лимиты аккаунта «{subscription.account_name}» уменьшены',
+        f'Как вы запланировали, лимиты аккаунта «{subscription.account_name}» уменьшены.\n\n'
+        f'Было: {_limits(previous)}\nСтало: {_limits(subscription.limits)}\n\nOpenCloud',
+        [subscription.email],
+        subscription.origin,
+    )
+
+
+def order_held(order: Order, subscription, reason: str) -> None:
+    _send(
+        f'[OpenCloud] Заказ №{order.pk} оплачен, но не применён — нужен оператор',
+        f'Заказ №{order.pk} ({order.get_kind_display()}, {order.get_method_display()}), аккаунт '
+        f'«{subscription.account_name}», {_sum(order)}.\n'
+        f'Не применён: {reason}.\n\n'
+        'Скорее всего, раньше прошёл другой заказ этого аккаунта. Верните деньги в админ-панели '
+        '(карточка заказа, таблица платежей) или договоритесь с клиентом.',
+        list(settings.ORDER_NOTIFY_EMAILS),
+        order,
+    )
+
+
+def payment_reversed(order: Order, subscription, *, exact: bool) -> None:
+    what = (
+        f'оплаченное время возвращено к {_date(subscription.paid_until)}'
+        if order.kind == Order.RENEWAL
+        else f'лимиты возвращены к: {_limits(subscription.limits)}'
+    )
+    check = '' if exact else '\n\nОтменено приблизительно — после этого заказа подписка менялась. Проверьте её.'
+    _send(
+        f'[OpenCloud] Оплата заказа №{order.pk} отменена в Paylov',
+        f'Заказ №{order.pk}, аккаунт «{subscription.account_name}», {_sum(order)}: деньги вернулись клиенту, '
+        f'{what}.{check}',
+        list(settings.ORDER_NOTIFY_EMAILS),
+        order,
+    )

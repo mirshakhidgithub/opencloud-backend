@@ -176,7 +176,7 @@ def overhead_for(token: str, project_ids) -> quotas.Overhead | None:
 
 def apply_quotas(order: Order, token: str, overhead: quotas.Overhead) -> dict:
     available = cloud.domain_quota_names(token, order.zadara_domain_id)
-    limits = quotas.limits(order, overhead, available)
+    limits = quotas.limits(quotas.paid(order), overhead, available)
     if limits != order.quota_limits:
         cloud.set_domain_quotas(token, order.zadara_domain_id, limits)
         _save(order, quota_limits=limits)
@@ -276,9 +276,7 @@ def sync_quotas() -> dict:
     for order in orders:
         try:
             project_ids = list(service.list_domain_projects(order.zadara_domain_id))
-            overhead = quotas.measured_overhead(vms, volumes, project_ids) or quotas.Overhead()
-            before = dict(order.quota_limits)
-            if apply_quotas(order, token, overhead) != before:
+            if _sync_one(order, token, vms, volumes, project_ids):
                 changed += 1
             if elastic_ips is not None and watch_elastic_ips(order, elastic_ips, project_ids):
                 over += 1
@@ -287,6 +285,29 @@ def sync_quotas() -> dict:
             logger.error('quota sync for order %s (%s): %s', order.pk, order.account_name, err.code)
 
     return {'accounts': len(orders), 'changed': changed, 'failed': failed, 'elastic_ips_over': over}
+
+
+def _sync_one(order: Order, token: str, vms, volumes, project_ids) -> bool:
+    overhead = quotas.measured_overhead(vms, volumes, project_ids) or quotas.Overhead()
+    before = dict(order.quota_limits)
+
+    return apply_quotas(order, token, overhead) != before
+
+
+def sync_account(order_id: int) -> dict | None:
+    """One account's quotas, now — after its paid limits changed (an upgrade
+    paid, a downgrade come due, either reversed) rather than at the next sweep."""
+    order = Order.objects.filter(pk=order_id, status=Order.ACTIVE).exclude(zadara_domain_id='').first()
+    if order is None:
+        return None
+
+    token = cloud.provisioner_token()
+    project_ids = list(service.list_domain_projects(order.zadara_domain_id))
+    _sync_one(order, token, resources.list_vms(token), resources.list_volumes(token), project_ids)
+    order.refresh_from_db(fields=['quota_limits'])
+    logger.info('order %s: quotas of "%s" set to %s', order.pk, order.account_name, order.quota_limits)
+
+    return order.quota_limits
 
 
 def _list_elastic_ips() -> list[dict] | None:
@@ -306,7 +327,7 @@ def watch_elastic_ips(order: Order, elastic_ips: list[dict], project_ids) -> boo
     instead: by e-mail once per rise above the paid number, not every run."""
     project_ids = set(project_ids)
     used = sum(1 for eip in elastic_ips if eip.get('projectId') in project_ids)
-    paid = quotas.package(order).get(Resource.ELASTIC_IP.value, 0)
+    paid = quotas.paid(order).get(Resource.ELASTIC_IP.value, 0)
     previous = order.elastic_ips_used
 
     if used != previous:

@@ -160,3 +160,53 @@ def quote(raw_items, months) -> dict:
         'total': str(total),
         'amountTiyin': int((total * 100).to_integral_value(ROUND_HALF_UP)),
     }
+
+
+def upgrade_quote(current: dict, new: dict, months: int, days: int, period_days: int) -> dict:
+    """What more of some resources costs for the rest of a paid period: the
+    extra quantity at today's monthly price, for `months` whole months and
+    `days` of the next one (a month of `period_days` days). Only increases are
+    priced; the caller makes sure there are no decreases."""
+    if months < 0 or days < 0 or period_days <= 0 or (months == 0 and days == 0):
+        raise QuoteError('Nothing is left of the paid period to price.', 'months')
+
+    prices, currency = _prices()
+    factor = Decimal(months) + Decimal(days) / Decimal(period_days)
+    lines = []
+    net = Decimal(0)
+    for resource in Resource:
+        extra = int(new.get(resource.value, 0)) - int(current.get(resource.value, 0))
+        if extra <= 0:
+            continue
+        if resource not in prices:
+            raise QuoteError(f'{resource.label} cannot be ordered right now.', resource.value)
+        total = _money(prices[resource] * extra * factor)
+        net += total
+        lines.append(
+            {
+                'resource': resource.value,
+                'label': resource.label,
+                'quantity': extra,
+                'pricePerMonth': str(_money(prices[resource])),
+                'months': months,
+                'days': days,
+                'total': str(total),
+            }
+        )
+    if not lines:
+        raise QuoteError('Nothing is added.', 'items')
+
+    subtotal, vat, total = split_vat(net)
+
+    return {
+        'currency': currency,
+        'months': months,
+        'days': days,
+        'periodDays': period_days,
+        'lines': lines,
+        'subtotal': str(subtotal),
+        'vatRate': float(vat_rate()),
+        'vatAmount': str(vat),
+        'total': str(total),
+        'amountTiyin': int((total * 100).to_integral_value(ROUND_HALF_UP)),
+    }

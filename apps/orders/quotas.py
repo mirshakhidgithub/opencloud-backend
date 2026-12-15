@@ -56,6 +56,19 @@ def package(order) -> dict[str, int]:
     return {line['resource']: int(line['quantity']) for line in (lines or []) if line.get('resource')}
 
 
+def paid(order) -> dict[str, int]:
+    """What the account created by this sign-up order pays for now: its
+    subscription's limits once it has one (they change with upgrades and
+    downgrades), the order's own package before that."""
+    from .models import Subscription
+
+    subscription = Subscription.objects.filter(origin_id=order.pk).only('limits').first()
+    if subscription is not None and subscription.limits:
+        return {key: int(value) for key, value in subscription.limits.items()}
+
+    return package(order)
+
+
 def estimated_overhead(vpcs: int = 1) -> Overhead:
     """Before the cloud's machines can be measured — right after the account is
     created, the DNS machine may still be starting."""
@@ -97,10 +110,9 @@ def _require(available: set[str], key: str, why: str) -> None:
         raise QuotaError('quota_key_missing', f'The account has no quota "{key}" ({why}); check the settings.')
 
 
-def limits(order, overhead: Overhead, available: set[str]) -> dict[str, int]:
-    """The account quotas for this order. `available` is the quota names the
-    account actually has — a key that is not there cannot be set."""
-    paid = package(order)
+def limits(paid: dict[str, int], overhead: Overhead, available: set[str]) -> dict[str, int]:
+    """The account quotas for a paid package (`paid`). `available` is the quota
+    names the account actually has — a key that is not there cannot be set."""
     vcpus = paid.get(Resource.VCPU.value, 0)
     ram_gb = paid.get(Resource.RAM_GB.value, 0)
     ssd_gb = paid.get(Resource.SSD_GB.value, 0)

@@ -6,6 +6,12 @@ The client's own paid time, in the console (`/api/v1/user/subscription*`).
                                       a bank-transfer invoice (companies only)
     GET  subscription/orders/<id>     one of this account's renewals — what the
                                       page asks after Paylov sends the client back
+    POST subscription/change/quote    {limits} → up: the price for the rest of
+                                      the period; down: from when, and what is
+                                      in use above the new limits
+    POST subscription/change          {limits, method} → up: an order to pay
+                                      (link or invoice); down: scheduled
+    DELETE subscription/downgrade     cancel a scheduled downgrade
 
 The account is the signed-in user's own (`request.user.account`); an account
 no order of ours created has no subscription, and the answer says so with
@@ -37,7 +43,15 @@ def _required(request):
 
 
 def _fail(err: subscriptions.SubscriptionError):
-    raise AppError(message=err.message, code=err.code, status_code=err.status_code)
+    raise AppError(message=err.message, code=err.code, status_code=err.status_code, details=err.details)
+
+
+def _created(order: Order) -> Response:
+    payload = order_payload(order)
+    if order.method == Order.CARD:
+        payload['paymentUrl'] = services.payment_url(order)
+
+    return Response({'data': payload}, status=201)
 
 
 class SubscriptionView(APIView):
@@ -51,22 +65,25 @@ class SubscriptionView(APIView):
         # Each term priced as the order would be, so the figure on the button
         # is the figure Paylov is asked for — no multiplying on the page.
         try:
-            monthly = subscriptions.quote(subscription, 1)
+            monthly = pricing.quote(dict(subscription.limits), 1)
+            next_monthly = subscriptions.quote(subscription, 1) if subscription.pending_limits else None
             prices = [
                 {'months': months, 'total': q['total'], 'amountTiyin': q['amountTiyin']}
                 for months in pricing.TERMS
                 for q in [subscriptions.quote(subscription, months)]
             ]
         except pricing.QuoteError:
-            monthly, prices = None, []
+            monthly, next_monthly, prices = None, None, []
 
-        renewals = subscription.orders.filter(kind=Order.RENEWAL).order_by('-created_at')[:20]
+        renewals = subscription.orders.filter(kind__in=Order.PAID_TIME_KINDS).order_by('-created_at')[:20]
 
         return Response(
             {
                 'data': {
                     **subscription_payload(subscription),
                     'monthly': monthly,
+                    'nextMonthly': next_monthly,
+                    'catalog': pricing.catalog(),
                     'terms': list(pricing.TERMS),
                     'prices': prices,
                     'orders': [order_payload(o) for o in renewals],
@@ -90,11 +107,66 @@ class SubscriptionRenewView(APIView):
         except subscriptions.SubscriptionError as err:
             _fail(err)
 
-        payload = order_payload(order)
-        if order.method == Order.CARD:
-            payload['paymentUrl'] = services.payment_url(order)
+        return _created(order)
 
-        return Response({'data': payload}, status=201)
+
+def _requested(request, subscription):
+    data = request.data if isinstance(request.data, dict) else {}
+    new = subscriptions.clean_limits(data.get('limits'))
+
+    return new, subscriptions.direction(subscription.limits, new), data
+
+
+class SubscriptionChangeQuoteView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        subscription = _required(request)
+        try:
+            new, way, _ = _requested(request, subscription)
+            answer = {'direction': way, 'limits': new, 'monthlyAfter': pricing.quote(new, 1)}
+            if way == subscriptions.UP:
+                answer['quote'] = subscriptions.upgrade_quote(subscription, new)
+            elif way == subscriptions.DOWN:
+                answer['effectiveFrom'] = subscription.paid_until.isoformat()
+                answer['overLimits'] = subscriptions.over_limits(subscription, new)
+        except subscriptions.SubscriptionError as err:
+            _fail(err)
+
+        return Response({'data': answer})
+
+
+class SubscriptionChangeView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        subscription = _required(request)
+        try:
+            new, way, data = _requested(request, subscription)
+            if way == subscriptions.UP:
+                return _created(subscriptions.upgrade(subscription, new, data.get('method') or Order.CARD))
+            if way == subscriptions.DOWN:
+                subscription = subscriptions.schedule_downgrade(subscription, new)
+                return Response({'data': subscription_payload(subscription)})
+        except subscriptions.SubscriptionError as err:
+            _fail(err)
+
+        raise AppError(
+            message='Add to some resources or take from others, not both at once.'
+            if way == subscriptions.MIXED
+            else 'These are the limits you have.',
+            code='mixed_change' if way == subscriptions.MIXED else 'no_change',
+            status_code=400,
+        )
+
+
+class SubscriptionDowngradeView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def delete(self, request):
+        subscription = subscriptions.cancel_downgrade(_required(request))
+
+        return Response({'data': subscription_payload(subscription)})
 
 
 class SubscriptionOrderView(APIView):
