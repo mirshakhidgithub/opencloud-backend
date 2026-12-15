@@ -436,12 +436,10 @@ class AdminUsageHistoryView(APIView):
 class AdminInvoiceView(APIView):
     """
     GET  /api/v1/admin/billing/invoice?period=YYYY-MM — the invoice for a month.
-    POST /api/v1/admin/billing/invoice {period} — issue it.
 
-    GET returns the issued document if there is one and a live draft otherwise,
-    in the same shape, so one screen renders both. Issuing is what freezes the
-    figures; before that the draft follows the tariff, which is why it is worth
-    looking at before pressing the button.
+    The issued document if there is one and a live draft otherwise, in the same
+    shape, so one screen renders both. Issuing is OpenCloud's: operators do it
+    in the panel; POST here is refused.
     """
 
     permission_classes = [IsAdmin]
@@ -458,58 +456,9 @@ class AdminInvoiceView(APIView):
         return Response({'data': document, 'meta': {'account': account, 'period': label}})
 
     def post(self, request):
-        account, domain_id = account_domain(request)
-        payload = request.data if isinstance(request.data, dict) else {}
-
-        first, last, label = _period(payload)
-
-        if first > date.today():
-            raise AppError(
-                message='That month has not started yet.',
-                code='invalid_request',
-                status_code=400,
-            )
-
-        document = invoice_engine.draft(account, domain_id, first, last, label)
-
-        # Refused here, not only in the browser. Issuing consumes a number and
-        # freezes the figures, so a document that is not a valid счёт-фактура
-        # must never get one — a UI-only check let an empty one through once.
-        if document['missingRequisites']:
-            raise AppError(
-                message='Cannot issue: missing ' + ', '.join(document['missingRequisites']),
-                code='requisites_incomplete',
-                status_code=409,
-            )
-
-        if document['daysMeasured'] == 0:
-            raise AppError(
-                message='Nothing was measured in that month, so there is nothing to invoice.',
-                code='nothing_to_invoice',
-                status_code=409,
-            )
-        if not any(line['priced'] for line in document['lines']):
-            raise AppError(
-                message='No priced resources in that month — set a price list first.',
-                code='tariff_not_configured',
-                status_code=409,
-            )
-
-        # The readable name, not USERNAME_FIELD — that is the Zadara user id,
-        # which means nothing to whoever reads the document later.
-        issuer = getattr(request.user, 'username', '') or request.user.get_username()
-        issued = invoice_engine.issue(account, domain_id, first, last, label, issuer)
-        record(
-            request,
-            'invoice.issue',
-            resource_type='invoice',
-            resource_id=issued['number'],
-            resource_name=f'{account} {label}',
-            outcome=AuditLog.SUCCESS,
-            detail={'total': issued['total'], 'currency': issued['currency']},
-        )
-
-        return Response({'data': issued, 'meta': {'account': account, 'period': label}})
+        # Issuing takes the next document number and freezes the figures: an
+        # operator does it, in the panel (`platform_admin.AccountInvoiceView`).
+        raise AppError(message='Invoices are issued by OpenCloud.', code='invoices_by_operator', status_code=403)
 
 
 class AdminInvoiceListView(APIView):
