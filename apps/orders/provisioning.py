@@ -9,7 +9,7 @@ The same steps an MSP admin takes in the console by hand, in the same order:
              default VPC and its DNS machine on its own)
     user     the client's user, `<account>-admin`, with a random password
              nobody ever sees and must_change_password set
-    access   the onboarding policies and the member role — not tenant_admin
+    access   the onboarding policies, tenant_admin and _member_ (as by hand)
     quotas   paid package + the cloud's own machines (see `quotas`)
 
 then, once active, a password-reset link goes to the client: they set their own
@@ -86,8 +86,8 @@ def _save(order: Order, **fields) -> None:
 def _check_config() -> None:
     if not settings.ZADARA_ONBOARDING_EDGENET_IP_POOL_ID:
         raise ProvisioningError('config', 'ZADARA_ONBOARDING_EDGENET_IP_POOL_ID is not set.')
-    if not settings.ZADARA_ONBOARDING_ROLE:
-        raise ProvisioningError('config', 'ZADARA_ONBOARDING_ROLE is not set.')
+    if not settings.ZADARA_ONBOARDING_ROLES:
+        raise ProvisioningError('config', 'ZADARA_ONBOARDING_ROLES is not set.')
 
 
 # -- Steps ------------------------------------------------------------------- #
@@ -162,7 +162,8 @@ def _access(order: Order, token: str) -> None:
         cloud.set_aws_policies(
             token, order.zadara_user_id, order.zadara_project_id, settings.ZADARA_ONBOARDING_AWS_POLICY_IDS
         )
-    identity.grant_project_role(token, order.zadara_project_id, order.zadara_user_id, settings.ZADARA_ONBOARDING_ROLE)
+    for role in settings.ZADARA_ONBOARDING_ROLES:
+        identity.grant_project_role(token, order.zadara_project_id, order.zadara_user_id, role)
 
 
 def overhead_for(token: str, project_ids) -> quotas.Overhead | None:

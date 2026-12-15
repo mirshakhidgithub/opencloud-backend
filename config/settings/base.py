@@ -341,8 +341,11 @@ ZADARA_PROVISIONER_PROJECT = env('ZADARA_PROVISIONER_PROJECT', default='')
 ZADARA_ONBOARDING_EDGENET_IP_POOL_ID = env('ZADARA_ONBOARDING_EDGENET_IP_POOL_ID', default='')
 ZADARA_ONBOARDING_STRATO_POLICY_IDS = env.list('ZADARA_ONBOARDING_STRATO_POLICY_IDS', default=[])
 ZADARA_ONBOARDING_AWS_POLICY_IDS = env.list('ZADARA_ONBOARDING_AWS_POLICY_IDS', default=[])
-# The client's user is a plain project member, not tenant_admin (decided 2026-12-07).
-ZADARA_ONBOARDING_ROLE = env('ZADARA_ONBOARDING_ROLE', default='_member_')
+# The client's user gets what an MSP admin gives a client by hand in the console:
+# tenant_admin and _member_. tenant_admin lets the client manage their own users;
+# it cannot change the account's quotas — checked on prod 2026-12-15, the cloud
+# answers "Not allowed to set account quotas" — so prepaid limits still hold.
+ZADARA_ONBOARDING_ROLES = env.list('ZADARA_ONBOARDING_ROLES', default=['tenant_admin', '_member_'])
 # The one volume type each paid medium is granted on. Every other volume type
 # gets no capacity beyond what the cloud's own machines hold on it.
 ZADARA_ONBOARDING_SSD_VOLUME_TYPE_ID = env('ZADARA_ONBOARDING_SSD_VOLUME_TYPE_ID', default='')

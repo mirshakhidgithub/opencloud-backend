@@ -3,7 +3,6 @@ Creating an approved client's account in the cloud, and keeping its quotas.
 
 What must not happen:
   * an account created twice, or someone else's account adopted, on a retry;
-  * the client's user made tenant_admin;
   * quotas that leave a paid resource uncapped, give capacity on a volume type
     nobody paid for, or charge the cloud's own DNS machine to the client;
   * the cloud's own machines on the client's bill.
@@ -192,11 +191,13 @@ def test_an_approved_order_becomes_an_account(fake_cloud, approved):
     assert order.zadara_username == 'acme-admin'
 
 
-def test_the_client_is_a_member_not_a_tenant_admin(fake_cloud, approved):
+def test_the_client_gets_the_roles_given_by_hand(fake_cloud, approved):
+    # tenant_admin, so the client manages their own users; the cloud refuses
+    # it the account's quotas, so the prepaid limits still hold.
     order = provisioning.provision(approved.pk)
 
     roles = [call[3] for call in fake_cloud.named('role')]
-    assert roles == ['_member_']
+    assert roles == ['tenant_admin', '_member_']
     assert fake_cloud.named('strato') == [('strato', order.zadara_user_id, order.zadara_project_id, ('strato-1',))]
     assert fake_cloud.named('aws') == [('aws', order.zadara_user_id, order.zadara_project_id, ('aws-1',))]
 
