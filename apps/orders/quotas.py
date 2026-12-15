@@ -16,6 +16,9 @@ capacity is free on a type nobody paid for.
 
 Every key the package is priced on must be capped, or it is free: a quota this
 module cannot set stops provisioning with an error rather than leaving it open.
+The one exception is Elastic IPs: this cloud has no quota for them, so with
+ZADARA_QUOTA_KEY_ELASTIC_IP empty they are left uncapped and the quota sync
+watches them instead (`provisioning.watch_elastic_ips`).
 """
 
 from dataclasses import dataclass, field
@@ -135,11 +138,12 @@ def limits(order, overhead: Overhead, available: set[str]) -> dict[str, int]:
         paid_mb = ssd_gb * MB_PER_GB if type_id == ssd_type else hdd_gb * MB_PER_GB if type_id == hdd_type else 0
         result[key] = paid_mb + overhead.disk_mb_by_type.get(type_id, 0)
 
-    # Capped even when none were bought: an uncapped Elastic IP is a free one.
+    # Capped even when none were bought, where the cloud has such a quota: an
+    # uncapped Elastic IP is a free one. Where it has none, the key is left
+    # empty and the quota sync reports an account holding more than it paid for.
     eip_key = settings.ZADARA_QUOTA_KEY_ELASTIC_IP
-    if not eip_key:
-        raise QuotaError('elastic_ip_key_unset', 'ZADARA_QUOTA_KEY_ELASTIC_IP is not set; Elastic IPs would be free.')
-    _require(available, eip_key, 'Elastic IP')
-    result[eip_key] = eips
+    if eip_key:
+        _require(available, eip_key, 'Elastic IP')
+        result[eip_key] = eips
 
     return result

@@ -91,6 +91,9 @@ class Order(models.Model):
     zadara_username = models.CharField(max_length=255, blank=True, default='')
     # The account quotas last written to the cloud: paid package + system overhead.
     quota_limits = models.JSONField(default=dict, blank=True)
+    # Elastic IPs the account holds, as last counted by the quota sync. This
+    # cloud has no quota for them, so they are watched instead of capped.
+    elastic_ips_used = models.PositiveIntegerField(default=0)
     provision_step = models.CharField(max_length=32, blank=True, default='')
     provision_error = models.TextField(blank=True, default='')
     provisioned_at = models.DateTimeField(null=True, blank=True)

@@ -34,6 +34,7 @@ from apps.integrations.zadara import identity
 from apps.integrations.zadara import password as zadara_password
 from apps.integrations.zadara import provisioning as cloud
 from apps.integrations.zadara import resources, service
+from apps.billing.models import Resource
 from apps.integrations.zadara.exceptions import ZadaraError
 
 from . import notify, quotas
@@ -87,10 +88,6 @@ def _check_config() -> None:
         raise ProvisioningError('config', 'ZADARA_ONBOARDING_EDGENET_IP_POOL_ID is not set.')
     if not settings.ZADARA_ONBOARDING_ROLE:
         raise ProvisioningError('config', 'ZADARA_ONBOARDING_ROLE is not set.')
-    if not settings.ZADARA_QUOTA_KEY_ELASTIC_IP:
-        # Checked before anything is created: quotas are the last step, and an
-        # account left without them would be uncapped.
-        raise ProvisioningError('config', 'ZADARA_QUOTA_KEY_ELASTIC_IP is not set.')
 
 
 # -- Steps ------------------------------------------------------------------- #
@@ -271,8 +268,9 @@ def sync_quotas() -> dict:
     token = cloud.provisioner_token()
     vms = resources.list_vms(token)
     volumes = resources.list_volumes(token)
+    elastic_ips = _list_elastic_ips()
 
-    changed = failed = 0
+    changed = failed = over = 0
     for order in orders:
         try:
             project_ids = list(service.list_domain_projects(order.zadara_domain_id))
@@ -280,8 +278,42 @@ def sync_quotas() -> dict:
             before = dict(order.quota_limits)
             if apply_quotas(order, token, overhead) != before:
                 changed += 1
+            if elastic_ips is not None and watch_elastic_ips(order, elastic_ips, project_ids):
+                over += 1
         except (quotas.QuotaError, ZadaraError) as err:
             failed += 1
             logger.error('quota sync for order %s (%s): %s', order.pk, order.account_name, err.code)
 
-    return {'accounts': len(orders), 'changed': changed, 'failed': failed}
+    return {'accounts': len(orders), 'changed': changed, 'failed': failed, 'elastic_ips_over': over}
+
+
+def _list_elastic_ips() -> list[dict] | None:
+    """Every Elastic IP in the cluster, through the service token (it sees all
+    accounts, as the billing collector does), or None when the list failed: a
+    missing count must not read as "holds none"."""
+    try:
+        return resources.list_elastic_ips(service.get_service_token())
+    except ZadaraError as err:
+        logger.warning('quota sync: Elastic IPs unavailable (%s); not watched this run', err.code)
+        return None
+
+
+def watch_elastic_ips(order: Order, elastic_ips: list[dict], project_ids) -> bool:
+    """Count the account's Elastic IPs and say whether it holds more than it
+    paid for. This cloud has no quota to cap them, so an operator is told
+    instead: by e-mail once per rise above the paid number, not every run."""
+    project_ids = set(project_ids)
+    used = sum(1 for eip in elastic_ips if eip.get('projectId') in project_ids)
+    paid = quotas.package(order).get(Resource.ELASTIC_IP.value, 0)
+    previous = order.elastic_ips_used
+
+    if used != previous:
+        _save(order, elastic_ips_used=used)
+    if used <= paid:
+        return False
+
+    logger.warning('order %s (%s): %s Elastic IPs held, %s paid for', order.pk, order.account_name, used, paid)
+    if used > previous:
+        notify.elastic_ips_over(order, used=used, paid=paid)
+
+    return True

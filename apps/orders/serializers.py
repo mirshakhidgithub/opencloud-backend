@@ -4,6 +4,9 @@
 string for display. No floats: they would round a tiyin away sooner or later.
 """
 
+from apps.billing.models import Resource
+
+from . import quotas
 from .models import Order, Payment
 
 
@@ -74,6 +77,10 @@ def order_payload(order: Order, *, operator: bool = False) -> dict:
                 'projectId': order.zadara_project_id or None,
                 'userId': order.zadara_user_id or None,
                 'quotaLimits': order.quota_limits or {},
+                'elasticIps': {
+                    'paid': quotas.package(order).get(Resource.ELASTIC_IP.value, 0),
+                    'used': order.elastic_ips_used,
+                },
             },
             'applicant': (
                 {

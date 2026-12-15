@@ -266,14 +266,103 @@ def test_elastic_ips_are_capped_even_when_none_were_bought(fake_cloud, db):
     assert fake_cloud.quotas[order.zadara_domain_id]['elastic_ips'] == 0
 
 
-def test_without_an_elastic_ip_quota_key_nothing_is_created(fake_cloud, approved, settings):
+def test_without_an_elastic_ip_quota_the_rest_is_still_capped(fake_cloud, approved, settings):
+    # This cloud has no Elastic IP quota: the key stays empty, the account is
+    # created, and everything else is capped as before.
     settings.ZADARA_QUOTA_KEY_ELASTIC_IP = ''
 
     order = provisioning.provision(approved.pk)
 
-    assert order.status == Order.PROVISION_FAILED
-    assert 'ZADARA_QUOTA_KEY_ELASTIC_IP' in order.provision_error
-    assert fake_cloud.calls == []
+    assert order.status == Order.ACTIVE
+    limits = fake_cloud.quotas[order.zadara_domain_id]
+    assert 'elastic_ips' not in limits
+    assert limits['cores'] == 4 + 1
+    assert limits['volume_megabytes_vt-hdd'] == 0
+
+
+# --- Elastic IPs, watched where they cannot be capped -------------------------
+
+
+def eip(project_id, n):
+    return {'id': f'eip-{project_id}-{n}', 'publicIp': f'203.0.113.{n}', 'projectId': project_id}
+
+
+@pytest.fixture
+def active(fake_cloud, approved, settings, monkeypatch):
+    settings.ZADARA_QUOTA_KEY_ELASTIC_IP = ''
+    fake_cloud.elastic_ips = []
+    monkeypatch.setattr(service, 'get_service_token', lambda force=False: 'svc-token')
+    monkeypatch.setattr(resources, 'list_elastic_ips', lambda token: list(fake_cloud.elastic_ips))
+    order = provisioning.provision(approved.pk)
+    mail.outbox.clear()
+    return order
+
+
+def over_notices():
+    return [m for m in mail.outbox if 'Elastic IP' in m.subject]
+
+
+def test_elastic_ips_within_the_paid_number_raise_nothing(fake_cloud, active):
+    pid = active.zadara_project_id
+    fake_cloud.elastic_ips = [eip(pid, 1), eip(pid, 2), eip('someone-else', 3)]
+
+    result = provisioning.sync_quotas()
+
+    active.refresh_from_db()
+    assert active.elastic_ips_used == 2
+    assert result['elastic_ips_over'] == 0
+    assert over_notices() == []
+
+
+def test_more_elastic_ips_than_paid_tells_the_operators_once(fake_cloud, active, caplog):
+    pid = active.zadara_project_id
+    fake_cloud.elastic_ips = [eip(pid, n) for n in range(1, 4)]   # 3 held, 2 paid
+
+    with caplog.at_level('WARNING', logger='payments'):
+        assert provisioning.sync_quotas()['elastic_ips_over'] == 1
+    assert '3 Elastic IPs held, 2 paid for' in caplog.text
+    [notice] = over_notices()
+    assert notice.to == ['ops@opencloud.test']
+    assert 'используется 3, оплачено 2' in notice.body
+
+    # Next run, nothing new: still reported in the log, not mailed again.
+    provisioning.sync_quotas()
+    assert len(over_notices()) == 1
+
+    # One more on top: mailed again.
+    fake_cloud.elastic_ips.append(eip(pid, 4))
+    provisioning.sync_quotas()
+    assert len(over_notices()) == 2
+    active.refresh_from_db()
+    assert active.elastic_ips_used == 4
+
+
+def test_an_unreadable_elastic_ip_list_is_not_read_as_none_held(fake_cloud, active, monkeypatch):
+    pid = active.zadara_project_id
+    fake_cloud.elastic_ips = [eip(pid, n) for n in range(1, 4)]
+    provisioning.sync_quotas()
+
+    def down(token):
+        raise ZadaraError('upstream_error', 'down')
+
+    monkeypatch.setattr(resources, 'list_elastic_ips', down)
+    result = provisioning.sync_quotas()
+
+    active.refresh_from_db()
+    assert active.elastic_ips_used == 3
+    assert result['failed'] == 0
+
+
+@pytest.mark.urls('config.urls_admin')
+def test_the_operator_sees_paid_and_held_elastic_ips(fake_cloud, active, client, platform_client):
+    fake_cloud.elastic_ips = [eip(active.zadara_project_id, 1)]
+    provisioning.sync_quotas()
+    platform_client(role=OPS)
+
+    response = client.get(f'/api/v1/platform/orders/{active.pk}')
+
+    assert response.status_code == 200
+    assert response.json()['data']['provisioning']['elasticIps'] == {'paid': 2, 'used': 1}
 
 
 def test_sync_follows_the_dns_machines_as_vpcs_are_added(fake_cloud, approved):

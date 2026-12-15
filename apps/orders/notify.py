@@ -98,3 +98,15 @@ def provisioning_failed(order: Order) -> None:
         list(settings.ORDER_NOTIFY_EMAILS),
         order,
     )
+
+
+def elastic_ips_over(order: Order, *, used: int, paid: int) -> None:
+    _send(
+        f'[OpenCloud] Аккаунт «{order.account_name}» держит больше Elastic IP, чем оплатил',
+        f'Заказ №{order.pk}, аккаунт «{order.account_name}».\n'
+        f'Elastic IP: используется {used}, оплачено {paid}.\n\n'
+        'В облаке нет квоты на Elastic IP, поэтому лишние адреса не блокируются. '
+        'Свяжитесь с клиентом: пусть освободит лишние адреса или докупит их.',
+        list(settings.ORDER_NOTIFY_EMAILS),
+        order,
+    )
