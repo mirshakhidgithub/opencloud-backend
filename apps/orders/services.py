@@ -117,6 +117,20 @@ def _int(value) -> int | None:
     return None
 
 
+def _not_found(method: str, params: dict) -> Answer:
+    """Answer "order not found", saying in the log what Paylov sent: the
+    `account` it named and which params came, so a wrong shape shows. Only
+    `account` is logged in full (cut short), never the other values."""
+    logger.warning(
+        'paylov %s: order not found (account=%.300r, params=%s)',
+        method,
+        params.get('account'),
+        sorted(str(key)[:40] for key in params)[:20],
+    )
+
+    return Answer(ORDER_NOT_FOUND, 'Order not found')
+
+
 def _order_id(params: dict) -> int | None:
     account = params.get('account')
     if not isinstance(account, dict):
@@ -148,7 +162,7 @@ def check(params: dict) -> Answer:
     order_id = _order_id(params)
     order = Order.objects.filter(pk=order_id).first() if order_id is not None else None
     if order is None:
-        return Answer(ORDER_NOT_FOUND, 'Order not found')
+        return _not_found('check', params)
 
     if order.status == Order.PAID:
         return Answer(REFUSED, 'order_already_paid')
@@ -176,7 +190,7 @@ def perform(params: dict) -> Answer:
 
     order_id = _order_id(params)
     if order_id is None:
-        return Answer(ORDER_NOT_FOUND, 'Order not found')
+        return _not_found('perform', params)
 
     try:
         with transaction.atomic():
@@ -184,7 +198,7 @@ def perform(params: dict) -> Answer:
             # transaction retried, or two checkouts racing — go one at a time.
             order = Order.objects.select_for_update().filter(pk=order_id).first()
             if order is None:
-                return Answer(ORDER_NOT_FOUND, 'Order not found')
+                return _not_found('perform', params)
 
             existing = Payment.objects.filter(provider=Payment.PAYLOV, transaction_id=transaction_id).first()
             if existing is not None:

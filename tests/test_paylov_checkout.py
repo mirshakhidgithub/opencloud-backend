@@ -173,6 +173,29 @@ def test_check_unknown_order(client, db, account):
     assert status(call(client, 'transaction.check', p)) == '303'
 
 
+def test_unknown_order_is_logged_with_what_paylov_sent(client, db, caplog):
+    # A list, as Paylov's own transaction API shows `account`: not our shape.
+    account = [{'name': 'order_id', 'value': '10'}]
+    p = {'account': account, 'amount': 500, 'amount_tiyin': 50_000, 'currency': 860}
+
+    with caplog.at_level('WARNING', logger='payments'):
+        assert status(call(client, 'transaction.check', p)) == '303'
+
+    message = caplog.records[-1].getMessage()
+    assert 'paylov check: order not found' in message
+    assert "'name': 'order_id'" in message and "'value': '10'" in message
+    assert "['account', 'amount', 'amount_tiyin', 'currency']" in message
+
+
+def test_perform_without_order_id_is_logged(client, db, caplog):
+    p = {'transaction_id': '5f1c1c9e-3a1b-4c2d-9e8f-0a1b2c3d4e5f', 'account': {'order': 7}, 'amount_tiyin': 50_000, 'currency': 860}
+
+    with caplog.at_level('WARNING', logger='payments'):
+        assert status(call(client, 'transaction.perform', p)) == '303'
+
+    assert "paylov perform: order not found (account={'order': 7}" in caplog.records[-1].getMessage()
+
+
 def test_check_refuses_a_paid_order(client, order):
     order.status = Order.PAID
     order.save()
