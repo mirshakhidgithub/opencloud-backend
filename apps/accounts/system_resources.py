@@ -49,3 +49,54 @@ def without_system_volumes(volumes, vms) -> list[dict]:
     ids = system_vm_ids(vms)
 
     return [volume for volume in volumes if not is_system_volume(volume, ids)]
+
+
+def quota_held(vms, volumes, project_ids) -> dict[str, int]:
+    """What the cloud's machines in these projects hold, by quota name: `cores`,
+    `ram_mb`, `instances`, and per volume type `volumes_<type>` (count) and
+    `volume_megabytes_<type>` (MB) — the units the cloud's quota rows use."""
+    project_ids = set(project_ids)
+    system = [vm for vm in vms if vm.get('projectId') in project_ids and is_system_vm(vm)]
+    held: dict[str, int] = {}
+
+    def add(name: str, amount: int) -> None:
+        held[name] = held.get(name, 0) + amount
+
+    for vm in system:
+        add('cores', int(vm.get('vcpus') or 0))
+        add('ram_mb', int(vm.get('ramMB') or 0))
+        add('instances', 1)
+
+    ids = {vm['id'] for vm in system if vm.get('id')}
+    for volume in volumes:
+        type_id = volume.get('volumeTypeId')
+        if type_id and is_system_volume(volume, ids):
+            add(f'volumes_{type_id}', 1)
+            add(f'volume_megabytes_{type_id}', int(volume.get('sizeGiB') or 0) * 1024)
+
+    return held
+
+
+def without_system_quota(rows, held: dict[str, int], *, limits: bool = True) -> list[dict]:
+    """Quota rows (as `resources.normalize_quota` gives them) with the cloud's
+    machines taken out of the allocation — and, with `limits`, out of the
+    ceiling too, where that ceiling was raised for them (self-service accounts:
+    see `orders.quotas`). What is left is what the client paid for and uses."""
+    result = []
+    for row in rows:
+        amount = held.get(row.get('name') or '', 0)
+        if not amount:
+            result.append(row)
+            continue
+
+        row = dict(row)
+        row['allocated'] = max((row.get('allocated') or 0) - amount, 0)
+        if limits and not row.get('unlimited') and row.get('limit') is not None:
+            row['limit'] = max(row['limit'] - amount, 0)
+        limit = row.get('limit')
+        row['usedPercent'] = (
+            round(row['allocated'] / limit * 100, 1) if not row.get('unlimited') and limit else None
+        )
+        result.append(row)
+
+    return result
