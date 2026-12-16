@@ -9,6 +9,8 @@ from .views import (
     OrdersView,
     QuoteView,
     StartView,
+    SubscriptionRenewView,
+    SubscriptionView,
     VerifyView,
 )
 
@@ -22,4 +24,6 @@ urlpatterns = [
     path('orders', OrdersView.as_view(), name='signup-orders'),
     path('orders/<int:order_id>', OrderDetailView.as_view(), name='signup-order'),
     path('orders/<int:order_id>/pay', OrderPayView.as_view(), name='signup-order-pay'),
+    path('subscription', SubscriptionView.as_view(), name='signup-subscription'),
+    path('subscription/renew', SubscriptionRenewView.as_view(), name='signup-subscription-renew'),
 ]

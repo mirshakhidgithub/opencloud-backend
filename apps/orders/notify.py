@@ -170,12 +170,28 @@ def subscription_ending(subscription, *, days: int) -> None:
     )
 
 
+def _suspension_warning(subscription) -> str:
+    if not subscription.applicant.is_individual or not settings.SUBSCRIPTION_AUTO_SUSPEND:
+        return ''
+    from .suspension import grace_ends
+
+    ends = grace_ends(subscription)
+    if ends is None:
+        return ''
+
+    return (
+        f'Если долг не будет погашен до {_date(ends)}, аккаунт будет приостановлен: виртуальные машины '
+        'остановятся, а вход в облако будет закрыт до оплаты.\n\n'
+    )
+
+
 def subscription_lapsed(subscription) -> None:
     applicant = subscription.applicant
     _send(
         f'Аккаунт «{subscription.account_name}» не оплачен',
         f'Баланс аккаунта «{subscription.account_name}» закончился {_date(subscription.paid_until)}. '
         'Пока аккаунт работает, но каждый день с этой даты идёт в долг.\n\n'
+        f'{_suspension_warning(subscription)}'
         f'Пополнить баланс можно в кабинете: {_billing_url()}\n\nOpenCloud',
         [subscription.email],
         subscription.origin,
@@ -223,4 +239,65 @@ def payment_reversed(order: Order, subscription) -> None:
         f'и сняты с баланса. {_standing(subscription)}',
         list(settings.ORDER_NOTIFY_EMAILS),
         order,
+    )
+
+
+# -- Suspension -------------------------------------------------------------- #
+
+
+def _pay_url() -> str:
+    # The e-mail sign-in: a suspended account cannot sign in to the cloud.
+    return f'{settings.FRONTEND_BASE_URL.rstrip("/")}/orders'
+
+
+def account_suspended(subscription) -> None:
+    from .suspension import retention_ends
+
+    _send(
+        f'Аккаунт «{subscription.account_name}» приостановлен',
+        f'Аккаунт «{subscription.account_name}» приостановлен из-за неоплаты. Виртуальные машины '
+        'остановлены, вход в облако закрыт. Данные сохранены и хранятся до '
+        f'{_date(retention_ends(subscription))}.\n\n'
+        f'{_standing(subscription)}\n\n'
+        f'Погасить долг можно здесь, войдя по e-mail {subscription.email}: {_pay_url()}\n'
+        'После оплаты аккаунт включится, а остановленные машины запустятся сами.\n\nOpenCloud',
+        [subscription.email],
+        subscription.origin,
+    )
+    who = 'автоматически' if subscription.suspended_by == subscription.AUTO else subscription.suspended_by
+    _send(
+        f'[OpenCloud] «{subscription.account_name}» приостановлен',
+        f'Аккаунт «{subscription.account_name}» ({subscription.email}) приостановлен ({who}). '
+        f'{subscription.suspend_reason}\nБаланс: {_tiyin(subscription.balance_tiyin)}.',
+        list(settings.ORDER_NOTIFY_EMAILS),
+        subscription.origin,
+    )
+
+
+def account_resumed(subscription, *, by: str) -> None:
+    _send(
+        f'Аккаунт «{subscription.account_name}» снова работает',
+        f'Аккаунт «{subscription.account_name}» включён: вход в облако открыт, остановленные нами '
+        f'виртуальные машины запускаются.\n\n{_standing(subscription)}\n\nOpenCloud',
+        [subscription.email],
+        subscription.origin,
+    )
+    who = 'после оплаты' if by == subscription.AUTO else by
+    _send(
+        f'[OpenCloud] «{subscription.account_name}» возобновлён',
+        f'Аккаунт «{subscription.account_name}» возобновлён ({who}). {_standing(subscription)}',
+        list(settings.ORDER_NOTIFY_EMAILS),
+        subscription.origin,
+    )
+
+
+def retention_over(subscription) -> None:
+    _send(
+        f'[OpenCloud] «{subscription.account_name}»: срок хранения данных истёк',
+        f'Аккаунт «{subscription.account_name}» ({subscription.email}) приостановлен с '
+        f'{_date(subscription.suspended_at)}, {settings.SUBSCRIPTION_RETENTION_DAYS} дн. прошли. '
+        f'Баланс: {_tiyin(subscription.balance_tiyin)}.\n'
+        'Данные не удалены. Решите в админке, что с ними делать.',
+        list(settings.ORDER_NOTIFY_EMAILS),
+        subscription.origin,
     )

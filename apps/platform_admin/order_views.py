@@ -14,6 +14,14 @@ Orders waiting for an operator (`/api/v1/platform/orders*`).
     GET  subscriptions?overdue=1      self-service accounts, their balance and
                                       where it runs out (overdue: in debt)
     GET  subscriptions/<id>/ledger    one account's balance movements
+    PATCH subscriptions/<id> {customerKind}
+                                      OWNER/OPS — company or individual: decides
+                                      whether a debt suspends it by itself
+    POST subscriptions/<id>/suspend {reason}
+                                      OWNER/OPS — cut off now (machines stopped,
+                                      cloud sign-in closed); stays until resumed
+    POST subscriptions/<id>/resume    OWNER/OPS — let it back in
+    POST subscriptions/<id>/sync      OWNER/OPS — retry what the cloud refused
 
 Every decision lands in the action log, failures included.
 """
@@ -202,6 +210,8 @@ class SubscriptionsView(PlatformAPIView):
         qs = Subscription.objects.select_related('applicant', 'origin')
         if request.query_params.get('overdue') in ('1', 'true'):
             qs = qs.filter(paid_until__lte=timezone.now())
+        if request.query_params.get('suspended') in ('1', 'true'):
+            qs = qs.filter(suspended_at__isnull=False)
         if search := (request.query_params.get('q') or '').strip():
             qs = qs.filter(Q(account_name__icontains=search) | Q(applicant__email__icontains=search))
 
@@ -223,3 +233,111 @@ class SubscriptionLedgerView(PlatformAPIView):
         page = paginator.paginate_queryset(subscription.ledger.order_by('-created_at', '-pk'), request, view=self)
 
         return paginator.get_paginated_response([ledger_payload(e) for e in page])
+
+
+def _subscription(subscription_id: int) -> Subscription:
+    subscription = Subscription.objects.select_related('applicant', 'origin').filter(pk=subscription_id).first()
+    if subscription is None:
+        raise AppError(message='No such subscription.', code='not_found', status_code=404)
+
+    return subscription
+
+
+def _answer(subscription_id: int, status: int = 200) -> Response:
+    return Response({'data': subscription_payload(_subscription(subscription_id), operator=True)}, status=status)
+
+
+class SubscriptionDetailView(PlatformAPIView):
+    permission_classes = [CanWritePlatform]
+
+    def patch(self, request, subscription_id: int):
+        from apps.signup.models import Applicant
+
+        subscription = _subscription(subscription_id)
+        kind = request.data.get('customerKind') if isinstance(request.data, dict) else None
+        if kind not in dict(Applicant.KIND_CHOICES):
+            raise AppError(message='customerKind is "company" or "individual".', code='invalid_request', status_code=400)
+
+        applicant = subscription.applicant
+        previous = applicant.kind
+        applicant.kind = kind
+        applicant.save(update_fields=['kind', 'updated_at'])
+        services.record(
+            request,
+            'subscription.kind',
+            target_type='subscription',
+            target_id=str(subscription.pk),
+            target_account=subscription.account_name,
+            detail={'from': previous, 'to': kind},
+        )
+
+        return _answer(subscription.pk)
+
+
+class _SuspensionAction(PlatformAPIView):
+    permission_classes = [CanWritePlatform]
+    action = ''
+
+    def run(self, request, subscription: Subscription):
+        raise NotImplementedError
+
+    def post(self, request, subscription_id: int):
+        subscription = _subscription(subscription_id)
+        try:
+            detail = self.run(request, subscription) or {}
+        except subscriptions.SubscriptionError as err:
+            services.record(
+                request,
+                self.action,
+                target_type='subscription',
+                target_id=str(subscription.pk),
+                target_account=subscription.account_name,
+                outcome=AdminAction.FAILURE,
+                error_code=err.code,
+            )
+            raise AppError(message=err.message, code=err.code, status_code=err.status_code)
+
+        services.record(
+            request,
+            self.action,
+            target_type='subscription',
+            target_id=str(subscription.pk),
+            target_account=subscription.account_name,
+            detail=detail,
+        )
+
+        return _answer(subscription.pk, 202)
+
+
+class SubscriptionSuspendView(_SuspensionAction):
+    action = 'account.suspend'
+
+    def run(self, request, subscription):
+        from apps.orders import suspension
+
+        reason = str((request.data.get('reason') if isinstance(request.data, dict) else '') or '').strip()
+        if not reason:
+            raise subscriptions.SubscriptionError('reason_required', 'Say why the account is suspended.', 400)
+        suspension.suspend(subscription.pk, request.user.email, reason)
+
+        return {'reason': reason, 'balanceTiyin': subscription.balance_tiyin}
+
+
+class SubscriptionResumeView(_SuspensionAction):
+    action = 'account.resume'
+
+    def run(self, request, subscription):
+        from apps.orders import suspension
+
+        suspension.resume(subscription.pk, request.user.email)
+
+        return {'balanceTiyin': subscription.balance_tiyin}
+
+
+class SubscriptionSyncView(_SuspensionAction):
+    action = 'account.cloud_sync'
+
+    def run(self, request, subscription):
+        from apps.orders.tasks import sync_suspension
+
+        sync_suspension.delay(subscription.pk)

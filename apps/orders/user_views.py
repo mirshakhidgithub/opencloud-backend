@@ -35,6 +35,45 @@ from .serializers import ledger_payload, order_payload, subscription_payload
 LEDGER_ROWS = 60
 
 
+def full_payload(subscription) -> dict:
+    """Everything the billing page shows. Each term priced as the order would
+    be, so the figure on the button is the figure Paylov is asked for."""
+    try:
+        monthly = pricing.quote(dict(subscription.limits), 1)
+        tomorrow = subscriptions.local_day() + timedelta(days=1)
+        daily = subscriptions.day_charge(monthly['amountTiyin'], tomorrow)
+        prices = [
+            {'months': months, 'total': q['total'], 'amountTiyin': q['amountTiyin']}
+            for months in pricing.TERMS
+            for q in [subscriptions.quote(subscription, months)]
+        ]
+    except pricing.QuoteError:
+        monthly, daily, prices = None, None, []
+
+    # The shortest term that pays the whole debt: what brings a suspended
+    # account back. None when no term does (then several top-ups are needed).
+    debt = -subscription.balance_tiyin
+    debt_months = None
+    if debt > 0:
+        debt_months = next((p['months'] for p in prices if p['amountTiyin'] >= debt), None)
+
+    orders = subscription.orders.filter(kind__in=Order.PAID_TIME_KINDS).order_by('-created_at')[:20]
+    ledger = subscription.ledger.order_by('-created_at', '-pk')[:LEDGER_ROWS]
+
+    return {
+        **subscription_payload(subscription),
+        'monthly': monthly,
+        'dailyTiyin': daily,
+        'catalog': pricing.catalog(),
+        'terms': list(pricing.TERMS),
+        'prices': prices,
+        'debtMonths': debt_months,
+        'orders': [order_payload(o) for o in orders],
+        'ledger': [ledger_payload(e) for e in ledger],
+        'bankDetails': settings.BANK_DETAILS if not subscription.applicant.is_individual else None,
+    }
+
+
 def _subscription(request):
     return subscriptions.for_account((request.user.account or '').strip())
 
@@ -51,10 +90,10 @@ def _fail(err: subscriptions.SubscriptionError):
     raise AppError(message=err.message, code=err.code, status_code=err.status_code, details=err.details)
 
 
-def _created(order: Order) -> Response:
+def _created(order: Order, return_to: str | None = None) -> Response:
     payload = order_payload(order)
     if order.method == Order.CARD:
-        payload['paymentUrl'] = services.payment_url(order)
+        payload['paymentUrl'] = services.payment_url(order, return_to)
 
     return Response({'data': payload}, status=201)
 
@@ -71,38 +110,7 @@ class SubscriptionView(APIView):
         if subscription is None:
             return Response({'data': None})
 
-        # Each term priced as the order would be, so the figure on the button
-        # is the figure Paylov is asked for — no multiplying on the page.
-        try:
-            monthly = pricing.quote(dict(subscription.limits), 1)
-            tomorrow = subscriptions.local_day() + timedelta(days=1)
-            daily = subscriptions.day_charge(monthly['amountTiyin'], tomorrow)
-            prices = [
-                {'months': months, 'total': q['total'], 'amountTiyin': q['amountTiyin']}
-                for months in pricing.TERMS
-                for q in [subscriptions.quote(subscription, months)]
-            ]
-        except pricing.QuoteError:
-            monthly, daily, prices = None, None, []
-
-        orders = subscription.orders.filter(kind__in=Order.PAID_TIME_KINDS).order_by('-created_at')[:20]
-        ledger = subscription.ledger.order_by('-created_at', '-pk')[:LEDGER_ROWS]
-
-        return Response(
-            {
-                'data': {
-                    **subscription_payload(subscription),
-                    'monthly': monthly,
-                    'dailyTiyin': daily,
-                    'catalog': pricing.catalog(),
-                    'terms': list(pricing.TERMS),
-                    'prices': prices,
-                    'orders': [order_payload(o) for o in orders],
-                    'ledger': [ledger_payload(e) for e in ledger],
-                    'bankDetails': settings.BANK_DETAILS if not subscription.applicant.is_individual else None,
-                }
-            }
-        )
+        return Response({'data': full_payload(subscription)})
 
 
 class SubscriptionRenewView(APIView):

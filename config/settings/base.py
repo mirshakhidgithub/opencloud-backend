@@ -206,6 +206,12 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'orders.subscription_charges',
         'schedule': crontab(minute=7),
     },
+    # After the charges: suspends who is due, resumes who paid, and retries
+    # whatever the cloud refused last time.
+    'subscription-enforcement': {
+        'task': 'orders.subscription_enforcement',
+        'schedule': crontab(minute=17),
+    },
 }
 
 # --------------------------------------------------------------------------- #
@@ -438,6 +444,15 @@ PAYLOV_RENEWAL_RETURN_URL = env(
 BANK_TRANSFER_DAYS = env.int('BANK_TRANSFER_DAYS', default=10)
 # Our bank details, printed on a transfer invoice in the cabinet (plain text).
 BANK_DETAILS = env('BANK_DETAILS', default='')
+
+# Not paying (orders.suspension). An individual's account is suspended this many
+# days after its balance ran out — machines stopped, the cloud account disabled
+# — and resumed once the debt is paid. A company's only by an operator.
+SUBSCRIPTION_AUTO_SUSPEND = env.bool('SUBSCRIPTION_AUTO_SUSPEND', default=True)
+SUBSCRIPTION_GRACE_DAYS = env.int('SUBSCRIPTION_GRACE_DAYS', default=3)
+# How long a suspended account's data is kept before an operator is asked to
+# decide about it. Nothing is deleted by itself.
+SUBSCRIPTION_RETENTION_DAYS = env.int('SUBSCRIPTION_RETENTION_DAYS', default=30)
 
 # --------------------------------------------------------------------------- #
 # I18N / static

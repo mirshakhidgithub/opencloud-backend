@@ -239,3 +239,45 @@ def set_domain_quotas(token: str, domain_id: str, limits: dict[str, int]) -> Non
         request('PATCH', DOMAIN_QUOTAS_PATH.format(domain_id), token=token, json={'limits': limits}),
         'set account quotas',
     )
+
+
+# -- Suspension -------------------------------------------------------------- #
+# Tested on a test account (2026-12-16): a disabled domain refuses every sign-in
+# of its users — console, API, CLI — and its VPC keeps running. PUT is not an
+# endpoint here; PATCH is. Stopping a machine of another account needs an MSP
+# token with VMFullAccess; the cloud's own machines answer 403 "Cannot alter
+# internal resource" whatever the rights.
+
+VMS_PATH = '/api/v2/vms'
+
+
+def set_domain_enabled(token: str, domain_id: str, enabled: bool) -> None:
+    _checked(
+        request('PATCH', f'{DOMAINS_PATH}/{quote(domain_id)}', token=token, json={'enabled': bool(enabled)}),
+        'enable the account' if enabled else 'disable the account',
+    )
+
+
+def domain_project_ids(token: str, domain_id: str) -> set[str]:
+    data = _checked(request('GET', f'{PROJECTS_PATH}?domain_id={quote(domain_id)}', token=token), 'list projects')
+
+    return {str(p['id']) for p in _items(data, 'projects') if p.get('id') and p.get('domain_id') == domain_id}
+
+
+def list_domain_vms(token: str, domain_id: str) -> list[dict]:
+    """The account's machines, read fresh (never from the response cache):
+    what is about to be stopped or started must be what is there now."""
+    from .resources import normalize_vm
+
+    projects = domain_project_ids(token, domain_id)
+    data = _checked(request('GET', VMS_PATH, token=token), 'list machines')
+
+    return [vm for vm in (normalize_vm(raw) for raw in _items(data, 'vms')) if vm['projectId'] in projects]
+
+
+def vm_power(token: str, vm_id: str, on: bool) -> None:
+    body = {'action': 'powerup'} if on else {'action': 'shutdown', 'force': False}
+    _checked(
+        request('POST', f'{VMS_PATH}/{quote(vm_id)}/action', token=token, json=body),
+        'start the machine' if on else 'stop the machine',
+    )

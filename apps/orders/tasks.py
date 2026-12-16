@@ -57,6 +57,23 @@ def subscription_charges() -> dict:
     return subscriptions.charge_due()
 
 
+@shared_task(name='orders.subscription_enforcement')
+def subscription_enforcement() -> dict:
+    """Suspend who is due, resume who paid, retry what the cloud refused."""
+    from . import suspension
+
+    return suspension.enforce()
+
+
+@shared_task(name='orders.sync_suspension')
+def sync_suspension(subscription_id: int) -> str:
+    """Block or unblock one account in the cloud, as its subscription wants.
+    A failure is recorded on it and retried by the hourly pass."""
+    from . import suspension
+
+    return suspension.sync(subscription_id)
+
+
 @shared_task(name='orders.sync_account_quotas', autoretry_for=(Exception,), retry_backoff=60, max_retries=5)
 def sync_account_quotas(order_id: int) -> dict | None:
     """One account's quotas after its limits changed. Retried: limits that are

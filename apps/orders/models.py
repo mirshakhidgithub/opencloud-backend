@@ -240,6 +240,23 @@ class Subscription(models.Model):
     # sends each one once.
     last_reminder = models.CharField(max_length=32, blank=True, default='')
 
+    # Suspension: set while the account is cut off for not paying. What is
+    # wanted is here; whether the cloud already does it is `cloud_blocked`,
+    # and the worker brings the two together (`orders.suspension`).
+    AUTO = 'auto'
+    suspended_at = models.DateTimeField(null=True, blank=True)
+    # 'auto' (an individual's debt outlived the grace days), or the operator's e-mail.
+    suspended_by = models.CharField(max_length=255, blank=True, default='')
+    suspend_reason = models.CharField(max_length=500, blank=True, default='')
+    # The account is disabled in the cloud and its machines are stopped.
+    cloud_blocked = models.BooleanField(default=False)
+    # The machines we stopped — the ones to start again, and no others.
+    stopped_vms = models.JSONField(default=list, blank=True)
+    # The last thing the cloud refused while blocking or unblocking; retried.
+    cloud_error = models.CharField(max_length=500, blank=True, default='')
+    # The operators were told the data-keeping period is over (once).
+    retention_notified = models.BooleanField(default=False)
+
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -256,6 +273,10 @@ class Subscription(models.Model):
     @property
     def email(self) -> str:
         return self.applicant.email or self.origin.email
+
+    @property
+    def is_suspended(self) -> bool:
+        return self.suspended_at is not None
 
 
 class LedgerEntry(models.Model):

@@ -87,12 +87,14 @@ def create_order(
     )
 
 
-def payment_url(order: Order) -> str:
+def payment_url(order: Order, return_to: str | None = None) -> str:
     if not order.is_payable:
         raise ValueError('This order can no longer be paid.')
 
-    # A renewal is paid from the console, and goes back there.
-    return_to = settings.PAYLOV_RENEWAL_RETURN_URL if order.kind in Order.PAID_TIME_KINDS else None
+    # A renewal is paid from the console, and goes back there — unless it was
+    # paid from the e-mail sign-in (a suspended account), which says where.
+    if return_to is None and order.kind in Order.PAID_TIME_KINDS:
+        return_to = settings.PAYLOV_RENEWAL_RETURN_URL
 
     return checkout.payment_url(order.pk, order.amount_tiyin, currency=order.currency, return_to=return_to)
 

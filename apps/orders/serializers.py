@@ -136,8 +136,20 @@ def order_payload(order: Order, *, operator: bool = False) -> dict:
     return data
 
 
+def _suspends_at(subscription: Subscription):
+    from django.conf import settings
+
+    from .suspension import grace_ends
+
+    if subscription.is_suspended or not subscription.applicant.is_individual or not settings.SUBSCRIPTION_AUTO_SUSPEND:
+        return None
+
+    return grace_ends(subscription)
+
+
 def subscription_payload(subscription: Subscription, *, operator: bool = False) -> dict:
     from .subscriptions import days_left
+    from .suspension import retention_ends
 
     applicant = subscription.applicant
     data = {
@@ -151,10 +163,22 @@ def subscription_payload(subscription: Subscription, *, operator: bool = False) 
         'balanceTiyin': subscription.balance_tiyin,
         'balance': signed_money(subscription.balance_tiyin),
         'chargedThrough': subscription.charged_through.isoformat() if subscription.charged_through else None,
+        'suspended': subscription.is_suspended,
+        'suspendedAt': _at(subscription.suspended_at) if subscription.suspended_at else None,
+        'suspendedAuto': subscription.suspended_by == subscription.AUTO,
+        'suspendReason': subscription.suspend_reason or None,
+        # Where the data stops being kept unasked, and — for an individual in
+        # debt, not yet suspended — when the suspension comes.
+        'keptUntil': _at(kept) if (kept := retention_ends(subscription)) else None,
+        'suspendsAt': _at(due) if (due := _suspends_at(subscription)) else None,
     }
     if operator:
         data.update(
             {
+                'suspendedBy': subscription.suspended_by or None,
+                'cloudBlocked': subscription.cloud_blocked,
+                'cloudError': subscription.cloud_error or None,
+                'stoppedVms': len(subscription.stopped_vms or []),
                 'email': subscription.email,
                 'legalName': applicant.legal_name or None,
                 'originOrderId': subscription.origin_id,

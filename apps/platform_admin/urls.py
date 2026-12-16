@@ -24,8 +24,12 @@ from .order_views import (
     OrderRejectView,
     OrdersView,
     PaymentRefundView,
+    SubscriptionDetailView,
     SubscriptionLedgerView,
+    SubscriptionResumeView,
     SubscriptionsView,
+    SubscriptionSuspendView,
+    SubscriptionSyncView,
 )
 from .views import (
     AccountDetailView,
@@ -72,6 +76,18 @@ urlpatterns = [
         name='platform-order-transfer-received',
     ),
     path('subscriptions', SubscriptionsView.as_view(), name='platform-subscriptions'),
+    path('subscriptions/<int:subscription_id>', SubscriptionDetailView.as_view(), name='platform-subscription'),
+    path(
+        'subscriptions/<int:subscription_id>/suspend',
+        SubscriptionSuspendView.as_view(),
+        name='platform-subscription-suspend',
+    ),
+    path(
+        'subscriptions/<int:subscription_id>/resume',
+        SubscriptionResumeView.as_view(),
+        name='platform-subscription-resume',
+    ),
+    path('subscriptions/<int:subscription_id>/sync', SubscriptionSyncView.as_view(), name='platform-subscription-sync'),
     path(
         'subscriptions/<int:subscription_id>/ledger',
         SubscriptionLedgerView.as_view(),

@@ -18,6 +18,7 @@ A self-service account's limits and the balance that pays for them.
               charged for the rest of today at once, and need a balance that
               still pays for tomorrow — otherwise the client tops up with them
     reversed  money Paylov gives back is taken off the balance again
+    suspended for not paying — see `orders.suspension`; not charged meanwhile
     reminded  7 and 3 days before the balance runs out, on the last day it
               covers, and once it has run out
 
@@ -227,6 +228,11 @@ def charge(subscription: Subscription, today: date) -> int:
         return 0
     if subscription.charged_through >= today:
         return 0
+    if subscription.is_suspended:
+        # Not used while cut off, so not charged: the days pass, the debt stays.
+        subscription.charged_through = today
+        subscription.save(update_fields=['charged_through'])
+        return 0
     try:
         monthly = monthly_tiyin(subscription.limits)
     except pricing.QuoteError:
@@ -420,6 +426,8 @@ def change(subscription: Subscription, new: dict, now=None) -> Subscription:
     """Switch to `new` limits now, paid from the balance. Fewer are refused
     while in use; more need a balance that, after the rest of today at them,
     still pays for tomorrow."""
+    if subscription.is_suspended:
+        raise SubscriptionError('suspended', 'The account is suspended: pay the debt first.')
     if direction(subscription.limits, new) == SAME:
         raise SubscriptionError('no_change', 'These are the limits you have.', 400)
     _check_fits(subscription, new)   # asks the cloud: before the lock, not under it
@@ -566,12 +574,20 @@ def apply(order_id: int) -> Order | None:
         order.status = Order.APPLIED
         order.save(update_fields=['status', 'basis'])
         transaction.on_commit(lambda: notify.topup_applied(order, subscription, was_in_debt=was_in_debt))
+        if subscription.is_suspended:
+            transaction.on_commit(lambda: _resume_if_paid(subscription.pk))
         logger.info(
             'order %s: "%s" +%s, balance %s, paid until %s',
             order.pk, subscription.account_name, order.amount_tiyin, subscription.balance_tiyin, subscription.paid_until,
         )
 
     return order
+
+
+def _resume_if_paid(pk: int) -> None:
+    from .suspension import resume_if_paid
+
+    resume_if_paid(pk)
 
 
 def reverse(order: Order) -> None:
@@ -677,7 +693,8 @@ def send_reminders(today=None) -> dict:
     unless that one was sent already. A missed day sends the current stage, not
     every stage it skipped."""
     sent = 0
-    for subscription in Subscription.objects.select_related('applicant', 'origin'):
+    # A suspended account was told so, and is told again by nothing here.
+    for subscription in Subscription.objects.select_related('applicant', 'origin').filter(suspended_at__isnull=True):
         days = days_left(subscription, today)
         stage = _stage(days)
         if stage is None:

@@ -359,3 +359,49 @@ class OrderPayView(ApplicantAPIView):
             )
 
         return Response({'data': {'paymentUrl': _payment_url(order)}})
+
+
+# -- The account's balance, from the e-mail sign-in --------------------------- #
+# The way a suspended account pays: its users cannot sign in to the cloud, and
+# so not to the console either — the person who ordered it still can, here.
+
+
+def _own_subscription(request):
+    from apps.orders.models import Subscription
+
+    return Subscription.objects.select_related('applicant', 'origin').filter(applicant=request.user).first()
+
+
+class SubscriptionView(ApplicantAPIView):
+    """GET /signup/subscription — the balance, the debt and the top-ups; null
+    before the account exists."""
+
+    def get(self, request):
+        from apps.orders.user_views import full_payload
+
+        subscription = _own_subscription(request)
+
+        return Response({'data': full_payload(subscription) if subscription else None})
+
+
+class SubscriptionRenewView(ApplicantAPIView):
+    """POST /signup/subscription/renew {months, method} — a top-up at the current
+    limits; a card payment comes back to the e-mail sign-in's pages."""
+
+    def post(self, request):
+        from apps.orders import subscriptions
+        from apps.orders.user_views import _created, _fail
+
+        subscription = _own_subscription(request)
+        if subscription is None:
+            raise AppError(message='There is no account yet.', code='no_subscription', status_code=404)
+        data = request.data if isinstance(request.data, dict) else {}
+        try:
+            order = subscriptions.renew(subscription, data.get('months'), data.get('method') or Order.CARD)
+        except subscriptions.SubscriptionError as err:
+            _fail(err)
+        try:
+            return _created(order, settings.PAYLOV_RETURN_URL)
+        except PaylovError:
+            logger.exception('payment link for order %s could not be built', order.pk)
+            raise AppError(message='Payments are unavailable right now.', code='payments_unavailable', status_code=503)
