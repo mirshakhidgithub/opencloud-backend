@@ -115,25 +115,27 @@ def priced(db, monkeypatch):
     return tariff
 
 
-def test_an_account_admin_prices_their_own_account_only(client, signed_in, priced):
-    """The shared default is what every account without its own list is billed
-    by, so one customer's administrator must never be able to move it."""
+def test_an_account_admin_sees_prices_but_never_sets_them(client, signed_in, priced):
+    """An account's own list replaces the default entirely, so a client's
+    administrator who could write one could bill their account at zero."""
     signed_in(account='Acme', role=ADMIN)
 
+    assert client.get('/api/v1/admin/tariffs').status_code == 200
     response = client.put(
         '/api/v1/admin/tariffs',
-        {'currency': 'UZS', 'rates': {'vcpu': 1000}},
+        {'currency': 'UZS', 'rates': {'vcpu': 0}},
         content_type='application/json',
     )
 
-    assert response.status_code == 200
-    assert float(Tariff.objects.get(account='').rates.get(resource='vcpu').price_per_month) == 46000, 'default intact'
-    assert float(Tariff.objects.get(account='Acme').rates.get(resource='vcpu').price_per_month) == 1000
+    assert response.status_code == 403
+    assert response.json()['error']['code'] == 'prices_read_only'
+    assert not Tariff.objects.filter(account='Acme').exists()
+    assert float(Tariff.objects.get(account='').rates.get(resource='vcpu').price_per_month) == 46000
 
 
-def test_an_account_admin_issues_for_their_own_account_only(client, signed_in, priced, settings):
-    """The document is drawn for the session's account; nothing in the request
-    names one, so there is nothing to point at somebody else."""
+def test_an_account_admin_sees_the_invoice_but_never_issues_it(client, signed_in, priced, settings):
+    """Issuing takes the next document number and freezes the figures — an
+    operator's act, in the panel. The client sees the draft and the issued."""
     settings.BILLING_SELLER = {
         'name': 'OpenCloud',
         'taxId': '987654321',
@@ -152,12 +154,14 @@ def test_an_account_admin_issues_for_their_own_account_only(client, signed_in, p
     )
     signed_in(account='Acme', role=ADMIN)
 
+    assert client.get('/api/v1/admin/billing/invoice', {'period': '2026-08'}).status_code == 200
     response = client.post(
         '/api/v1/admin/billing/invoice', {'period': '2026-08'}, content_type='application/json'
     )
 
-    assert response.status_code == 200
-    assert [invoice.account for invoice in Invoice.objects.all()] == ['Acme']
+    assert response.status_code == 403
+    assert response.json()['error']['code'] == 'invoices_by_operator'
+    assert not Invoice.objects.exists()
 
 
 def test_a_plain_user_reaches_none_of_it(client, signed_in, priced):

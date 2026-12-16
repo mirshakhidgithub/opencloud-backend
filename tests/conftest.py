@@ -87,3 +87,16 @@ def platform_client(client, db):
         return admin
 
     return _sign_in
+
+
+def paylov_record(tx, status='payed'):
+    """Paylov's record of a transaction we hold, as its API gives it: the sum
+    and the order id are what the verifier compares with ours."""
+    from apps.orders.models import Payment
+
+    payment = Payment.objects.filter(transaction_id=tx).first()
+    record = {'id': tx, 'status': status}
+    if payment is not None:
+        record['amount_in_tiyin'] = payment.amount_tiyin
+        record['account'] = [{'name': 'order_id', 'title': 'Order ID', 'value': str(payment.order_id)}]
+    return record

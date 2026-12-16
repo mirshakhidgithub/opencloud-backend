@@ -10,9 +10,11 @@ operator might never open. Until the second factor is confirmed there is no
 session — an operator with a password alone can reach nothing.
 """
 
+from django.contrib.auth.hashers import check_password, make_password
+from django.core.cache import cache
 from django.utils import timezone
 from django.utils.decorators import method_decorator
-from django.views.decorators.csrf import ensure_csrf_cookie
+from django.views.decorators.csrf import csrf_protect, ensure_csrf_cookie
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -29,6 +31,37 @@ from .permissions import IsPlatformAdmin
 # in the response: the sign-in page is the one place we do not help people guess.
 _BAD_CREDENTIALS = 'Invalid e-mail or password.'
 
+# Wrong passwords are counted per e-mail and client address, not against the
+# operator: otherwise anyone who knows an operator's e-mail could keep them
+# locked out for good. The operator's own lock is left to wrong second
+# factors, which only someone holding the password can send. Addresses that
+# do not exist are counted the same way, so the lock says nothing about
+# which e-mails are operators.
+PASSWORD_TRIES = 5
+PASSWORD_LOCK_SECONDS = 15 * 60
+# Any e-mail, one address: a cap on spraying passwords across many.
+ADDRESS_TRIES = 30
+
+# Checked against for an unknown e-mail, so it takes as long as a known one.
+_DUMMY_HASH = make_password('not-a-password')
+
+
+def check_password_hash(raw: str) -> None:
+    check_password(raw, _DUMMY_HASH)
+
+
+def _count(key: str) -> int:
+    cache.add(key, 0, timeout=PASSWORD_LOCK_SECONDS)
+    try:
+        return cache.incr(key)
+    except ValueError:
+        cache.set(key, 1, timeout=PASSWORD_LOCK_SECONDS)
+        return 1
+
+
+def _locked() -> AppError:
+    return AppError(message='Too many failed attempts. Try again in a few minutes.', code='account_locked', status_code=403)
+
 
 @method_decorator(ensure_csrf_cookie, name='get')
 class CsrfView(APIView):
@@ -39,6 +72,9 @@ class CsrfView(APIView):
         return Response({'data': {'detail': 'ok'}})
 
 
+# Anonymous, so DRF would skip the CSRF check: without it another site could
+# sign a visitor's browser in to an account of its choosing (login CSRF).
+@method_decorator(csrf_protect, name='dispatch')
 class LoginView(APIView):
     """Step 1 — password. Never returns a session, only a ticket for step 2."""
 
@@ -46,32 +82,42 @@ class LoginView(APIView):
     authentication_classes = []
 
     def post(self, request):
-        email = (request.data.get('email') or '').strip().lower()
+        email = (request.data.get('email') or '').strip().lower()[:254]
         password = request.data.get('password') or ''
+        ip = services.client_ip(request)
+        pair_key = f'admin_login_fail:{email}:{ip}'
+        address_key = f'admin_login_ip:{ip}'
+
+        if (cache.get(pair_key) or 0) >= PASSWORD_TRIES or (cache.get(address_key) or 0) >= ADDRESS_TRIES:
+            services.record(request, 'admin.login', outcome=AdminAction.FAILURE, error_code='locked', detail={'email': email})
+            raise _locked()
 
         admin = PlatformAdmin.objects.filter(email=email).first()
 
         if admin is None or not admin.is_active:
+            check_password_hash(password)
+            _count(pair_key)
+            _count(address_key)
             services.record(
                 request, 'admin.login', outcome=AdminAction.FAILURE, error_code='unknown_operator',
                 detail={'email': email},
             )
             raise AppError(message=_BAD_CREDENTIALS, code='invalid_credentials', status_code=401)
 
-        if admin.is_locked:
-            services.record(request, 'admin.login', actor=admin, outcome=AdminAction.FAILURE, error_code='locked')
-            raise AppError(
-                message='Too many failed attempts. Try again in a few minutes.',
-                code='account_locked',
-                status_code=403,
-            )
-
         if not admin.check_password(password):
-            admin.note_failure()
+            _count(pair_key)
+            _count(address_key)
             services.record(
                 request, 'admin.login', actor=admin, outcome=AdminAction.FAILURE, error_code='bad_password'
             )
             raise AppError(message=_BAD_CREDENTIALS, code='invalid_credentials', status_code=401)
+
+        # Locked by wrong second factors: told only to whoever has the password.
+        if admin.is_locked:
+            services.record(request, 'admin.login', actor=admin, outcome=AdminAction.FAILURE, error_code='locked')
+            raise _locked()
+
+        cache.delete(pair_key)
 
         if admin.uses_access_code:
             return Response({'data': {'stage': 'code', 'ticket': tickets.issue(admin.pk, enrolling=False)}})
@@ -98,6 +144,9 @@ class LoginView(APIView):
         )
 
 
+# Anonymous, so DRF would skip the CSRF check: without it another site could
+# sign a visitor's browser in to an account of its choosing (login CSRF).
+@method_decorator(csrf_protect, name='dispatch')
 class LoginVerifyView(APIView):
     """Step 2 — the six digits, or the static access code. This is the only
     place a session is created."""
@@ -127,11 +176,7 @@ class LoginVerifyView(APIView):
         if admin.is_locked:
             tickets.revoke(ticket)
             services.record(request, 'admin.login', actor=admin, outcome=AdminAction.FAILURE, error_code='locked')
-            raise AppError(
-                message='Too many failed attempts. Try again in a few minutes.',
-                code='account_locked',
-                status_code=403,
-            )
+            raise _locked()
 
         # Decided by the operator's settings now, not by the stage step 1
         # announced: whatever factor this operator is on is the one that counts.
@@ -144,6 +189,13 @@ class LoginVerifyView(APIView):
                 raise AppError(message='That code is not valid.', code='invalid_access_code', status_code=401)
         else:
             enrolling = payload['enrolling']
+            if enrolling and admin.totp_confirmed_at:
+                # Enrolled since this ticket was issued, from another sign-in:
+                # a second enrolment must not replace the confirmed secret.
+                tickets.revoke(ticket)
+                raise AppError(
+                    message='This sign-in attempt expired. Start again.', code='mfa_expired', status_code=401
+                )
             secret = totp.decrypt(payload['pending_secret']) if enrolling else totp.decrypt(admin.totp_secret)
 
             if not secret or not totp.verify(secret, code, admin_id=admin.pk):
@@ -161,7 +213,7 @@ class LoginVerifyView(APIView):
 
         tickets.revoke(ticket)
         start_session(request, admin)
-        admin.note_success(services.client_ip(request))
+        admin.note_success(services.client_ip(request) or None)
         services.record(request, 'admin.login', actor=admin)
 
         return Response({'data': services.me_payload(admin)})

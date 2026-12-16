@@ -71,6 +71,23 @@ if not env.bool('USE_REDIS_CACHE', default=False):
 if DATABASES['default']['ENGINE'].endswith('sqlite3'):
     _errors.append('DATABASE_URL is unset — production would run on sqlite.')
 
+# The provisioning password can create accounts, users and quotas anywhere in
+# the cloud. It is a file mounted into the worker alone; as an environment
+# variable it would sit in the shared .env and so in every container, the
+# public cabinet API included.
+if env('ZADARA_PROVISIONER_PASSWORD', default=''):
+    _errors.append(
+        'ZADARA_PROVISIONER_PASSWORD is set as an environment variable, which every '
+        'container sharing .env can read. Remove it from .env and put it in the '
+        'secret file mounted into the worker (ZADARA_PROVISIONER_PASSWORD_FILE, see DEPLOY.md).'
+    )
+elif ZADARA_PROVISIONER_PASSWORD and OPENCLOUD_PROCESS != 'worker':
+    _errors.append(
+        f'This process ({OPENCLOUD_PROCESS or "OPENCLOUD_PROCESS unset"}) can read the '
+        'provisioning password. Only the Celery worker creates accounts; mount the '
+        'secret into the worker service alone.'
+    )
+
 if _errors:
     from django.core.exceptions import ImproperlyConfigured
 

@@ -190,3 +190,87 @@ def test_the_command_refuses_a_weak_code(monkeypatch, code, why):
         call_command('setplatformadmincode', '--email', EMAIL)
 
     assert not PlatformAdmin.objects.get(email=EMAIL).uses_access_code
+
+
+# --- wrong passwords: who gets locked out ----------------------------------------
+
+
+def wrong_password(client, email=EMAIL, ip='198.51.100.7'):
+    return client.post(
+        LOGIN, {'email': email, 'password': 'nope'}, content_type='application/json', HTTP_X_REAL_IP=ip
+    )
+
+
+def test_wrong_passwords_lock_the_address_not_the_operator(client):
+    """Whoever knows an operator's e-mail must not be able to lock them out."""
+    admin = make_operator(code=CODE)
+
+    for _ in range(5):
+        assert wrong_password(client).status_code == 401
+    assert wrong_password(client).json()['error']['code'] == 'account_locked'
+
+    admin.refresh_from_db()
+    assert not admin.is_locked
+    # The operator, from their own address, gets in.
+    response = client.post(
+        LOGIN, {'email': EMAIL, 'password': PASSWORD}, content_type='application/json', HTTP_X_REAL_IP='192.0.2.1'
+    )
+    assert response.status_code == 200
+
+
+def test_the_lock_does_not_tell_which_emails_are_operators(client):
+    make_operator(code=CODE)
+
+    answers = []
+    for email in (EMAIL, 'nobody@opencloud.uz'):
+        for _ in range(6):
+            response = wrong_password(client, email=email)
+        answers.append((response.status_code, response.json()['error']['code']))
+
+    assert answers[0] == answers[1] == (403, 'account_locked')
+
+
+def test_an_operator_locked_by_wrong_codes_is_told_only_after_the_right_password(client):
+    admin = make_operator(code=CODE)
+    PlatformAdmin.objects.filter(pk=admin.pk).update(locked_until=timezone.now() + timezone.timedelta(minutes=5))
+
+    assert wrong_password(client).json()['error']['code'] == 'invalid_credentials'
+    response = client.post(LOGIN, {'email': EMAIL, 'password': PASSWORD}, content_type='application/json')
+    assert response.json()['error']['code'] == 'account_locked'
+
+
+def test_wrong_codes_sent_together_are_all_counted(client):
+    admin = make_operator(code=CODE)
+
+    for _ in range(MAX_FAILED_ATTEMPTS):
+        admin.note_failure()   # a stale copy each time would count only one
+
+    admin.refresh_from_db()
+    assert admin.is_locked
+
+
+def test_a_stale_enrolment_ticket_cannot_replace_a_confirmed_secret(client):
+    admin = make_operator()
+    challenge = step_one(client)
+    assert challenge['stage'] == 'enroll'
+
+    # Meanwhile the operator enrolled from another sign-in.
+    first = pyotp.random_base32()
+    PlatformAdmin.objects.filter(pk=admin.pk).update(
+        totp_secret=totp.encrypt(first), totp_confirmed_at=timezone.now()
+    )
+
+    response = step_two(client, challenge['ticket'], pyotp.TOTP(challenge['secret']).now())
+
+    assert response.status_code == 401
+    admin.refresh_from_db()
+    assert totp.decrypt(admin.totp_secret) == first
+
+
+@pytest.mark.parametrize('path', [LOGIN, VERIFY])
+def test_operator_sign_in_needs_the_csrf_token(path):
+    from django.test import Client
+
+    response = Client(enforce_csrf_checks=True).post(path, {}, content_type='application/json')
+
+    assert response.status_code == 403

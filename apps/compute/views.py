@@ -4,6 +4,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.accounts import system_resources
 from apps.audit.models import AuditLog
 from apps.audit.services import record
 from apps.authentication import vault
@@ -39,6 +40,22 @@ def _fail(err: ZadaraError, fallback: str):
     )
 
 
+def _hidden() -> AppError:
+    # The cloud's own machines (a VPC's DNS server) are not the client's: as
+    # absent by id as they are from the list.
+    return AppError(message='Virtual machine not found.', code='not_found', status_code=404)
+
+
+def _refuse_system_vm(token: str, vm_id: str) -> None:
+    """Before acting on a machine: one read to make sure it is not the cloud's."""
+    try:
+        vm = zadara_resources.get_vm(token, vm_id)
+    except ZadaraError as err:
+        _fail(err, 'Failed to load the virtual machine')
+    if system_resources.is_system_vm(vm):
+        raise _hidden()
+
+
 class VmListView(APIView):
     """GET /api/v1/user/vms — VMs of the user's current project."""
 
@@ -59,6 +76,8 @@ class VmListView(APIView):
                     status_code=403,
                 )
             raise AppError(message='Failed to load virtual machines', code=err.code, status_code=502)
+
+        vms = system_resources.without_system_vms(vms)
 
         return Response(
             {
@@ -85,6 +104,9 @@ class VmDetailView(APIView):
             vm = zadara_resources.get_vm(token, vm_id)
         except ZadaraError as err:
             _fail(err, 'Failed to load the virtual machine')
+
+        if system_resources.is_system_vm(vm):
+            raise _hidden()
 
         return Response({'data': vm})
 
@@ -113,6 +135,8 @@ class VmActionView(APIView):
         # Named before the action so the audit entry is readable even if the
         # machine disappears right after.
         name = (request.data.get('name') or '').strip()
+
+        _refuse_system_vm(token, vm_id)
 
         try:
             zadara_resources.vm_action(token, vm_id, action, force=force)
@@ -160,6 +184,8 @@ class VmConsoleView(APIView):
     def post(self, request, vm_id: str):
         token = _token(request)
         name = (request.data.get('name') or '').strip()
+
+        _refuse_system_vm(token, vm_id)
 
         try:
             session = zadara_resources.get_vm_console(token, vm_id)

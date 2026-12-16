@@ -21,7 +21,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.audit.models import AuditLog
-from apps.accounts import backups
+from apps.accounts import backups, system_resources
 from apps.audit.services import record
 from apps.authentication import vault
 from apps.common.concurrency import gather
@@ -32,7 +32,7 @@ from apps.integrations.zadara import resources as zadara_resources
 
 from . import invoices as invoice_engine
 from . import rates as rate_engine
-from .models import BillingProfile, Invoice, Resource, Tariff, TariffRate, UsageSnapshot
+from .models import BillingProfile, Invoice, Resource, Tariff, UsageSnapshot
 
 RUNNING = ('active', 'running')
 
@@ -107,14 +107,18 @@ def _live_measurements(token: str, project_id: str, *, with_backups: bool = True
     def mine(name):
         return [item for item in results[name].value or [] if item.get('projectId') == project_id]
 
-    for vm in mine('machines'):
+    # As the daily collector does: the cloud's own machines and their disks
+    # are neither shown to the client nor priced.
+    all_machines = mine('machines')
+
+    for vm in system_resources.without_system_vms(all_machines):
         values['vms_total'] += 1
         if vm['status'].lower() in RUNNING:
             values['vms_running'] += 1
             values['vcpus'] += vm['vcpus']
             values['ram_mb'] += vm['ramMB']
 
-    for volume in mine('volumes'):
+    for volume in system_resources.without_system_volumes(mine('volumes'), all_machines):
         key = {'SSD': 'ssd_gib', 'HDD': 'hdd_gib'}.get(volume.get('media') or '', 'unlabelled_gib')
         values[key] += volume['sizeGiB']
 
@@ -344,11 +348,10 @@ class AdminUsageExportView(APIView):
 class AdminTariffView(APIView):
     """
     GET /api/v1/admin/tariffs — the price list this account is billed by.
-    PUT /api/v1/admin/tariffs — set its rates.
 
-    An administrator edits their OWN account's list. Editing the shared default
-    is deliberately not possible here: one account's admin must not be able to
-    change what every other account pays.
+    Read-only: the client's administrator sees their prices but never sets
+    them — neither the shared default nor an account's own list. Operators
+    set both in the panel.
     """
 
     permission_classes = [IsAdmin]
@@ -389,53 +392,12 @@ class AdminTariffView(APIView):
         )
 
     def put(self, request):
-        account, _ = account_domain(request)
-
-        payload = request.data if isinstance(request.data, dict) else {}
-        currency = str(payload.get('currency') or 'UZS').strip()[:8]
-        submitted = payload.get('rates')
-        if not isinstance(submitted, dict):
-            raise AppError(
-                message='rates must be an object of resource → price per month',
-                code='invalid_request',
-                status_code=400,
-            )
-
-        unknown = set(submitted) - {resource.value for resource in Resource}
-        if unknown:
-            raise AppError(
-                message=f'Unknown resources: {", ".join(sorted(unknown))}',
-                code='invalid_request',
-                status_code=400,
-            )
-
-        prices = {}
-        for resource, value in submitted.items():
-            try:
-                price = float(value)
-            except (TypeError, ValueError):
-                raise AppError(message=f'Price for {resource} is not a number', code='invalid_request', status_code=400)
-
-            if price < 0:
-                raise AppError(message=f'Price for {resource} is negative', code='invalid_request', status_code=400)
-
-            prices[resource] = price
-
-        tariff, _created = Tariff.objects.update_or_create(
-            account=account,
-            defaults={'name': f'{account} price list', 'currency': currency, 'is_active': True},
+        # Prices are ours to set, in the operators' panel (`platform_admin`):
+        # an account's own list replaces the default entirely, so a client who
+        # could write it could bill themselves at zero.
+        raise AppError(
+            message='Prices are set by OpenCloud.', code='prices_read_only', status_code=403
         )
-
-        for resource, price in prices.items():
-            TariffRate.objects.update_or_create(
-                tariff=tariff, resource=resource, defaults={'price_per_month': price}
-            )
-
-        # A resource left out of the payload is cleared rather than kept: an
-        # editor that silently preserves an old price is how stale bills happen.
-        TariffRate.objects.filter(tariff=tariff).exclude(resource__in=prices).delete()
-
-        return self.get(request)
 
 
 class AdminUsageHistoryView(APIView):
@@ -474,12 +436,10 @@ class AdminUsageHistoryView(APIView):
 class AdminInvoiceView(APIView):
     """
     GET  /api/v1/admin/billing/invoice?period=YYYY-MM — the invoice for a month.
-    POST /api/v1/admin/billing/invoice {period} — issue it.
 
-    GET returns the issued document if there is one and a live draft otherwise,
-    in the same shape, so one screen renders both. Issuing is what freezes the
-    figures; before that the draft follows the tariff, which is why it is worth
-    looking at before pressing the button.
+    The issued document if there is one and a live draft otherwise, in the same
+    shape, so one screen renders both. Issuing is OpenCloud's: operators do it
+    in the panel; POST here is refused.
     """
 
     permission_classes = [IsAdmin]
@@ -496,58 +456,9 @@ class AdminInvoiceView(APIView):
         return Response({'data': document, 'meta': {'account': account, 'period': label}})
 
     def post(self, request):
-        account, domain_id = account_domain(request)
-        payload = request.data if isinstance(request.data, dict) else {}
-
-        first, last, label = _period(payload)
-
-        if first > date.today():
-            raise AppError(
-                message='That month has not started yet.',
-                code='invalid_request',
-                status_code=400,
-            )
-
-        document = invoice_engine.draft(account, domain_id, first, last, label)
-
-        # Refused here, not only in the browser. Issuing consumes a number and
-        # freezes the figures, so a document that is not a valid счёт-фактура
-        # must never get one — a UI-only check let an empty one through once.
-        if document['missingRequisites']:
-            raise AppError(
-                message='Cannot issue: missing ' + ', '.join(document['missingRequisites']),
-                code='requisites_incomplete',
-                status_code=409,
-            )
-
-        if document['daysMeasured'] == 0:
-            raise AppError(
-                message='Nothing was measured in that month, so there is nothing to invoice.',
-                code='nothing_to_invoice',
-                status_code=409,
-            )
-        if not any(line['priced'] for line in document['lines']):
-            raise AppError(
-                message='No priced resources in that month — set a price list first.',
-                code='tariff_not_configured',
-                status_code=409,
-            )
-
-        # The readable name, not USERNAME_FIELD — that is the Zadara user id,
-        # which means nothing to whoever reads the document later.
-        issuer = getattr(request.user, 'username', '') or request.user.get_username()
-        issued = invoice_engine.issue(account, domain_id, first, last, label, issuer)
-        record(
-            request,
-            'invoice.issue',
-            resource_type='invoice',
-            resource_id=issued['number'],
-            resource_name=f'{account} {label}',
-            outcome=AuditLog.SUCCESS,
-            detail={'total': issued['total'], 'currency': issued['currency']},
-        )
-
-        return Response({'data': issued, 'meta': {'account': account, 'period': label}})
+        # Issuing takes the next document number and freezes the figures: an
+        # operator does it, in the panel (`platform_admin.AccountInvoiceView`).
+        raise AppError(message='Invoices are issued by OpenCloud.', code='invoices_by_operator', status_code=403)
 
 
 class AdminInvoiceListView(APIView):
