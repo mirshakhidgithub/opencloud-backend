@@ -24,6 +24,7 @@ from .order_views import (
     OrderRejectView,
     OrdersView,
     PaymentRefundView,
+    SubscriptionLedgerView,
     SubscriptionsView,
 )
 from .views import (
@@ -71,5 +72,10 @@ urlpatterns = [
         name='platform-order-transfer-received',
     ),
     path('subscriptions', SubscriptionsView.as_view(), name='platform-subscriptions'),
+    path(
+        'subscriptions/<int:subscription_id>/ledger',
+        SubscriptionLedgerView.as_view(),
+        name='platform-subscription-ledger',
+    ),
     path('payments/<int:payment_id>/refund', PaymentRefundView.as_view(), name='platform-payment-refund'),
 ]

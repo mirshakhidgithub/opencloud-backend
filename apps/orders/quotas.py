@@ -58,8 +58,8 @@ def package(order) -> dict[str, int]:
 
 def paid(order) -> dict[str, int]:
     """What the account created by this sign-up order pays for now: its
-    subscription's limits once it has one (they change with upgrades and
-    downgrades), the order's own package before that."""
+    subscription's limits once it has one (the client changes them), the
+    order's own package before that."""
     from .models import Subscription
 
     subscription = Subscription.objects.filter(origin_id=order.pk).only('limits').first()

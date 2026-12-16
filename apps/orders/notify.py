@@ -126,19 +126,34 @@ def _billing_url() -> str:
     return f'{settings.FRONTEND_BASE_URL.rstrip("/")}/console/billing'
 
 
-def renewal_applied(order: Order, subscription, *, was_overdue: bool) -> None:
-    debt = ' Задолженность за прошедшие дни погашена.' if was_overdue else ''
+def _tiyin(amount: int) -> str:
+    sign = '−' if amount < 0 else ''
+    amount = abs(amount)
+
+    return sign + f'{amount // 100:,}'.replace(',', ' ') + f'.{amount % 100:02d} сум'
+
+
+def _standing(subscription) -> str:
+    if subscription.balance_tiyin < 0:
+        return f'Баланс: {_tiyin(subscription.balance_tiyin)} — это долг, пополните баланс.'
+
+    return f'Баланс: {_tiyin(subscription.balance_tiyin)}, его хватит до {_date(subscription.paid_until)}.'
+
+
+def topup_applied(order: Order, subscription, *, was_in_debt: bool) -> None:
+    debt = ' Сначала из неё погашен долг.' if was_in_debt else ''
     _send(
-        f'Оплата {_sum(order)} получена — аккаунт «{subscription.account_name}» оплачен до {_date(subscription.paid_until)}',
-        f'Мы получили оплату заказа №{order.pk} на сумму {_sum(order)} за {order.months} мес.{debt}\n\n'
-        f'Аккаунт «{subscription.account_name}» оплачен до {_date(subscription.paid_until)}.\n\nOpenCloud',
+        f'Баланс аккаунта «{subscription.account_name}» пополнен на {_sum(order)}',
+        f'Мы получили оплату заказа №{order.pk} на сумму {_sum(order)}.{debt}\n\n'
+        f'{_standing(subscription)}\n'
+        'Каждый день с баланса списывается стоимость дня по вашим текущим лимитам.\n\nOpenCloud',
         [subscription.email],
         order,
     )
     _send(
-        f'[OpenCloud] «{subscription.account_name}» продлил на {order.months} мес. — {_sum(order)}',
+        f'[OpenCloud] «{subscription.account_name}» пополнил баланс на {_sum(order)}',
         f'Заказ №{order.pk} ({order.get_method_display()}), аккаунт «{subscription.account_name}».\n'
-        f'Оплачено до {_date(subscription.paid_until)}.{debt}',
+        f'{_standing(subscription)}',
         list(settings.ORDER_NOTIFY_EMAILS),
         order,
     )
@@ -147,9 +162,9 @@ def renewal_applied(order: Order, subscription, *, was_overdue: bool) -> None:
 def subscription_ending(subscription, *, days: int) -> None:
     when = 'сегодня' if days == 0 else f'через {days} дн. ({_date(subscription.paid_until)})'
     _send(
-        f'Оплаченный период аккаунта «{subscription.account_name}» заканчивается {when}',
-        f'Аккаунт «{subscription.account_name}» оплачен до {_date(subscription.paid_until)}.\n\n'
-        f'Продлить можно в кабинете: {_billing_url()}\n\nOpenCloud',
+        f'Баланс аккаунта «{subscription.account_name}» заканчивается {when}',
+        f'{_standing(subscription)}\n\n'
+        f'Пополнить можно в кабинете: {_billing_url()}\n\nOpenCloud',
         [subscription.email],
         subscription.origin,
     )
@@ -159,17 +174,17 @@ def subscription_lapsed(subscription) -> None:
     applicant = subscription.applicant
     _send(
         f'Аккаунт «{subscription.account_name}» не оплачен',
-        f'Оплаченный период аккаунта «{subscription.account_name}» закончился {_date(subscription.paid_until)}. '
-        'Пока аккаунт работает, но время с этой даты идёт в долг.\n\n'
-        f'Оплатить можно в кабинете: {_billing_url()}\n\nOpenCloud',
+        f'Баланс аккаунта «{subscription.account_name}» закончился {_date(subscription.paid_until)}. '
+        'Пока аккаунт работает, но каждый день с этой даты идёт в долг.\n\n'
+        f'Пополнить баланс можно в кабинете: {_billing_url()}\n\nOpenCloud',
         [subscription.email],
         subscription.origin,
     )
     kind = 'физлицо' if applicant.is_individual else 'организация'
     _send(
-        f'[OpenCloud] «{subscription.account_name}» не продлён ({kind})',
-        f'Аккаунт «{subscription.account_name}» ({kind}, {subscription.email}) оплачен до '
-        f'{_date(subscription.paid_until)} и не продлён.',
+        f'[OpenCloud] «{subscription.account_name}» не пополнил баланс ({kind})',
+        f'Аккаунт «{subscription.account_name}» ({kind}, {subscription.email}): баланс закончился '
+        f'{_date(subscription.paid_until)}. Баланс: {_tiyin(subscription.balance_tiyin)}.',
         list(settings.ORDER_NOTIFY_EMAILS),
         subscription.origin,
     )
@@ -184,69 +199,28 @@ def _limits(limits: dict) -> str:
     return ', '.join(f'{limits[key]} {label}' for key, label in _UNITS.items() if limits.get(key)) or '—'
 
 
-def upgrade_applied(subscription, previous: dict) -> None:
+def limits_changed(subscription, previous: dict) -> None:
     _send(
-        f'Лимиты аккаунта «{subscription.account_name}» увеличены',
-        f'Оплата получена, лимиты аккаунта «{subscription.account_name}» увеличены.\n\n'
+        f'Лимиты аккаунта «{subscription.account_name}» изменены',
+        f'Лимиты аккаунта «{subscription.account_name}» изменены.\n\n'
         f'Было: {_limits(previous)}\nСтало: {_limits(subscription.limits)}\n\n'
-        f'Аккаунт оплачен до {_date(subscription.paid_until)}.\n\nOpenCloud',
+        f'Со следующего дня списание идёт по новым лимитам. {_standing(subscription)}\n\nOpenCloud',
         [subscription.email],
         subscription.origin,
     )
     _send(
-        f'[OpenCloud] «{subscription.account_name}» увеличил лимиты',
-        f'Было: {_limits(previous)}\nСтало: {_limits(subscription.limits)}',
+        f'[OpenCloud] «{subscription.account_name}» изменил лимиты',
+        f'Было: {_limits(previous)}\nСтало: {_limits(subscription.limits)}\n{_standing(subscription)}',
         list(settings.ORDER_NOTIFY_EMAILS),
         subscription.origin,
     )
 
 
-def downgrade_scheduled(subscription) -> None:
-    _send(
-        f'Уменьшение лимитов аккаунта «{subscription.account_name}» запланировано',
-        f'С {_date(subscription.pending_from)} лимиты аккаунта «{subscription.account_name}» станут такими:\n'
-        f'{_limits(subscription.pending_limits)}\n\n'
-        'Продление уже считается по новым лимитам. До этой даты всё работает как сейчас. '
-        f'Передумали — отмените в кабинете: {_billing_url()}\n\nOpenCloud',
-        [subscription.email],
-        subscription.origin,
-    )
-
-
-def downgrade_applied(subscription, previous: dict) -> None:
-    _send(
-        f'Лимиты аккаунта «{subscription.account_name}» уменьшены',
-        f'Как вы запланировали, лимиты аккаунта «{subscription.account_name}» уменьшены.\n\n'
-        f'Было: {_limits(previous)}\nСтало: {_limits(subscription.limits)}\n\nOpenCloud',
-        [subscription.email],
-        subscription.origin,
-    )
-
-
-def order_held(order: Order, subscription, reason: str) -> None:
-    _send(
-        f'[OpenCloud] Заказ №{order.pk} оплачен, но не применён — нужен оператор',
-        f'Заказ №{order.pk} ({order.get_kind_display()}, {order.get_method_display()}), аккаунт '
-        f'«{subscription.account_name}», {_sum(order)}.\n'
-        f'Не применён: {reason}.\n\n'
-        'Скорее всего, раньше прошёл другой заказ этого аккаунта. Верните деньги в админ-панели '
-        '(карточка заказа, таблица платежей) или договоритесь с клиентом.',
-        list(settings.ORDER_NOTIFY_EMAILS),
-        order,
-    )
-
-
-def payment_reversed(order: Order, subscription, *, exact: bool) -> None:
-    what = (
-        f'оплаченное время возвращено к {_date(subscription.paid_until)}'
-        if order.kind == Order.RENEWAL
-        else f'лимиты возвращены к: {_limits(subscription.limits)}'
-    )
-    check = '' if exact else '\n\nОтменено приблизительно — после этого заказа подписка менялась. Проверьте её.'
+def payment_reversed(order: Order, subscription) -> None:
     _send(
         f'[OpenCloud] Оплата заказа №{order.pk} отменена в Paylov',
-        f'Заказ №{order.pk}, аккаунт «{subscription.account_name}», {_sum(order)}: деньги вернулись клиенту, '
-        f'{what}.{check}',
+        f'Заказ №{order.pk}, аккаунт «{subscription.account_name}», {_sum(order)}: деньги вернулись клиенту '
+        f'и сняты с баланса. {_standing(subscription)}',
         list(settings.ORDER_NOTIFY_EMAILS),
         order,
     )

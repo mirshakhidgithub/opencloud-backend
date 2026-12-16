@@ -1,9 +1,8 @@
 """
-A self-service account's paid time after its first order.
+A self-service account's top-ups after its first order.
 
 What must not happen:
-  * time added for money Paylov does not confirm, or added twice;
-  * a late payment buying time from today, skipping the days used unpaid;
+  * money put on the balance that Paylov does not confirm, or put on twice;
   * a renewal waiting for an operator, or an operator approving one;
   * a private person invoiced for bank transfer, or a transfer marked by
     someone who may not touch money;
@@ -25,7 +24,7 @@ from django.utils import timezone
 from apps.billing.models import Resource, Tariff, TariffRate
 from apps.integrations.paylov import client as paylov
 from apps.orders import pricing, provisioning, review, services, subscriptions
-from apps.orders.models import Order, Payment, Subscription
+from apps.orders.models import LedgerEntry, Order, Payment, Subscription
 from apps.platform_admin.models import FINANCE, OPS
 from apps.signup.models import Applicant
 
@@ -106,7 +105,8 @@ def test_an_active_signup_order_gets_its_subscription(db):
     assert subscriptions.create_for(order) == subscription   # twice is once
 
     assert subscription.limits == {'vcpu': 2, 'ram_gb': 4}
-    assert subscription.paid_until == datetime(2027, 4, 30, 9, 0, tzinfo=dt_timezone.utc)
+    # From the start of its day in Tashkent (31 January), as the days are charged.
+    assert subscription.paid_until == datetime(2027, 4, 30, 0, 0, tzinfo=subscriptions.LOCAL)
     assert subscription.account_name == 'acme'
 
 
@@ -154,7 +154,7 @@ def test_an_account_without_a_subscription_is_told_so(client, signed_in, db):
     assert client.post('/api/v1/user/subscription/renew', {'months': 1}, content_type='application/json').status_code == 404
 
 
-def test_renewal_by_card_is_an_order_for_the_same_limits(client, signed_in, subscription):
+def test_a_top_up_by_card_is_an_order_for_the_same_limits(client, signed_in, subscription):
     signed_in(account='acme')
 
     response = client.post('/api/v1/user/subscription/renew', {'months': 3}, content_type='application/json')
@@ -190,7 +190,7 @@ def test_one_account_cannot_see_anothers_renewal(client, signed_in, subscription
 # --- money in -------------------------------------------------------------------
 
 
-def test_a_paid_renewal_extends_the_subscription_with_nobody_approving(
+def test_a_paid_top_up_goes_on_the_balance_with_nobody_approving(
     client, subscription, paylov_confirms, settle_inline, django_capture_on_commit_callbacks
 ):
     before = subscription.paid_until
@@ -202,25 +202,12 @@ def test_a_paid_renewal_extends_the_subscription_with_nobody_approving(
     order.refresh_from_db()
     subscription.refresh_from_db()
     assert order.status == Order.APPLIED
-    assert subscription.paid_until == subscriptions.add_months(before, 1)
+    opening = subscription.ledger.get(kind=LedgerEntry.OPENING).amount_tiyin
+    assert subscription.balance_tiyin == opening + order.amount_tiyin
+    assert subscription.paid_until > before + timedelta(days=27)
     to_client = [m for m in mail.outbox if m.to == ['client@acme.uz']]
-    assert len(to_client) == 1 and 'оплачен до' in to_client[0].subject
+    assert len(to_client) == 1 and 'пополнен' in to_client[0].subject
     assert not any('ждёт решения' in m.subject for m in mail.outbox)
-
-
-def test_a_late_payment_pays_for_the_days_used_first(client, priced, paylov_confirms, settle_inline,
-                                                    django_capture_on_commit_callbacks):
-    lapsed = timezone.now() - timedelta(days=5)
-    subscription = make_subscription(paid_until=lapsed)
-    order = subscriptions.renew(subscription, 1)
-
-    with django_capture_on_commit_callbacks(execute=True):
-        perform(client, order)
-
-    subscription.refresh_from_db()
-    # From where it stood, not from today: the five days were used.
-    assert subscription.paid_until == subscriptions.add_months(lapsed, 1)
-    assert any('Задолженность' in m.body for m in mail.outbox)
 
 
 def test_money_paylov_does_not_confirm_extends_nothing(client, subscription, settle_inline, monkeypatch,
@@ -253,7 +240,8 @@ def test_the_verifier_applies_it_once_paylov_confirms(client, subscription, monk
     assert tasks.verify_payments()['renewed'] == 0   # once
 
     subscription.refresh_from_db()
-    assert subscription.paid_until == subscriptions.add_months(before, 1)
+    assert subscription.ledger.filter(kind=LedgerEntry.PAYMENT, order=order).count() == 1
+    assert subscription.paid_until > before
 
 
 def test_an_operator_cannot_approve_or_reject_a_renewal(client, subscription, monkeypatch,
@@ -305,7 +293,7 @@ def test_a_company_gets_a_transfer_invoice_with_days_to_pay(client, signed_in, c
 
 
 @pytest.mark.urls('config.urls_admin')
-def test_finance_marks_a_transfer_received_and_the_time_is_added(client, platform_client, company):
+def test_finance_marks_a_transfer_received_and_the_money_is_added(client, platform_client, company):
     order = subscriptions.renew(company, 3, Order.BANK)
     before = company.paid_until
     platform_client(role=FINANCE)
@@ -317,7 +305,8 @@ def test_finance_marks_a_transfer_received_and_the_time_is_added(client, platfor
     order.refresh_from_db()
     company.refresh_from_db()
     assert order.status == Order.APPLIED
-    assert company.paid_until == subscriptions.add_months(before, 3)
+    assert company.ledger.filter(kind=LedgerEntry.PAYMENT, order=order).count() == 1
+    assert company.paid_until > subscriptions.add_months(before, 2)
     payment = order.payments.get()
     assert (payment.provider, payment.verified_at is not None) == (Payment.BANK, True)
     assert payment.payload['reference'] == 'PP-1442'
@@ -325,8 +314,7 @@ def test_finance_marks_a_transfer_received_and_the_time_is_added(client, platfor
     again = client.post(f'/api/v1/platform/orders/{order.pk}/transfer-received', {'reference': 'PP-1442'},
                         content_type='application/json')
     assert again.status_code == 409
-    company.refresh_from_db()
-    assert company.paid_until == subscriptions.add_months(before, 3)
+    assert company.ledger.filter(kind=LedgerEntry.PAYMENT).count() == 1
 
 
 @pytest.mark.urls('config.urls_admin')

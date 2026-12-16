@@ -1,22 +1,25 @@
 """
-The client's own paid time, in the console (`/api/v1/user/subscription*`).
+The client's own limits and balance, in the console (`/api/v1/user/subscription*`).
 
-    GET  subscription                 limits, price a month, paid until, orders
-    POST subscription/renew           {months, method} → a card payment link, or
-                                      a bank-transfer invoice (companies only)
-    GET  subscription/orders/<id>     one of this account's renewals — what the
+    GET  subscription                 limits, balance, price a day and a month,
+                                      where the balance runs out, the top-ups,
+                                      the latest balance movements and orders
+    POST subscription/renew           {months, method, limits?} → a top-up: a
+                                      card payment link, or a bank-transfer
+                                      invoice (companies only); with `limits`,
+                                      priced at them and switching to them once paid
+    GET  subscription/orders/<id>     one of this account's orders — what the
                                       page asks after Paylov sends the client back
-    POST subscription/change/quote    {limits} → up: the price for the rest of
-                                      the period; down: from when, and what is
-                                      in use above the new limits
-    POST subscription/change          {limits, method} → up: an order to pay
-                                      (link or invoice); down: scheduled
-    DELETE subscription/downgrade     cancel a scheduled downgrade
+    POST subscription/change/quote    {limits} → what switching now costs and
+                                      whether the balance allows it
+    POST subscription/change          {limits} → switched now, paid from the balance
 
 The account is the signed-in user's own (`request.user.account`); an account
 no order of ours created has no subscription, and the answer says so with
 `data: null` rather than an error — the billing page then shows only usage.
 """
+
+from datetime import timedelta
 
 from django.conf import settings
 from rest_framework.permissions import IsAuthenticated
@@ -27,7 +30,9 @@ from apps.common.exceptions import AppError
 
 from . import pricing, services, subscriptions
 from .models import Order
-from .serializers import order_payload, subscription_payload
+from .serializers import ledger_payload, order_payload, subscription_payload
+
+LEDGER_ROWS = 60
 
 
 def _subscription(request):
@@ -54,6 +59,10 @@ def _created(order: Order) -> Response:
     return Response({'data': payload}, status=201)
 
 
+def _data(request) -> dict:
+    return request.data if isinstance(request.data, dict) else {}
+
+
 class SubscriptionView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -66,27 +75,30 @@ class SubscriptionView(APIView):
         # is the figure Paylov is asked for — no multiplying on the page.
         try:
             monthly = pricing.quote(dict(subscription.limits), 1)
-            next_monthly = subscriptions.quote(subscription, 1) if subscription.pending_limits else None
+            tomorrow = subscriptions.local_day() + timedelta(days=1)
+            daily = subscriptions.day_charge(monthly['amountTiyin'], tomorrow)
             prices = [
                 {'months': months, 'total': q['total'], 'amountTiyin': q['amountTiyin']}
                 for months in pricing.TERMS
                 for q in [subscriptions.quote(subscription, months)]
             ]
         except pricing.QuoteError:
-            monthly, next_monthly, prices = None, None, []
+            monthly, daily, prices = None, None, []
 
-        renewals = subscription.orders.filter(kind__in=Order.PAID_TIME_KINDS).order_by('-created_at')[:20]
+        orders = subscription.orders.filter(kind__in=Order.PAID_TIME_KINDS).order_by('-created_at')[:20]
+        ledger = subscription.ledger.order_by('-created_at', '-pk')[:LEDGER_ROWS]
 
         return Response(
             {
                 'data': {
                     **subscription_payload(subscription),
                     'monthly': monthly,
-                    'nextMonthly': next_monthly,
+                    'dailyTiyin': daily,
                     'catalog': pricing.catalog(),
                     'terms': list(pricing.TERMS),
                     'prices': prices,
-                    'orders': [order_payload(o) for o in renewals],
+                    'orders': [order_payload(o) for o in orders],
+                    'ledger': [ledger_payload(e) for e in ledger],
                     'bankDetails': settings.BANK_DETAILS if not subscription.applicant.is_individual else None,
                 }
             }
@@ -98,23 +110,14 @@ class SubscriptionRenewView(APIView):
 
     def post(self, request):
         subscription = _required(request)
-        data = request.data if isinstance(request.data, dict) else {}
-        months = data.get('months')
-        method = data.get('method') or Order.CARD
-
+        data = _data(request)
         try:
-            order = subscriptions.renew(subscription, months, method)
+            limits = subscriptions.clean_limits(data['limits']) if data.get('limits') else None
+            order = subscriptions.renew(subscription, data.get('months'), data.get('method') or Order.CARD, limits)
         except subscriptions.SubscriptionError as err:
             _fail(err)
 
         return _created(order)
-
-
-def _requested(request, subscription):
-    data = request.data if isinstance(request.data, dict) else {}
-    new = subscriptions.clean_limits(data.get('limits'))
-
-    return new, subscriptions.direction(subscription.limits, new), data
 
 
 class SubscriptionChangeQuoteView(APIView):
@@ -123,13 +126,8 @@ class SubscriptionChangeQuoteView(APIView):
     def post(self, request):
         subscription = _required(request)
         try:
-            new, way, _ = _requested(request, subscription)
-            answer = {'direction': way, 'limits': new, 'monthlyAfter': pricing.quote(new, 1)}
-            if way == subscriptions.UP:
-                answer['quote'] = subscriptions.upgrade_quote(subscription, new)
-            elif way == subscriptions.DOWN:
-                answer['effectiveFrom'] = subscription.paid_until.isoformat()
-                answer['overLimits'] = subscriptions.over_limits(subscription, new)
+            new = subscriptions.clean_limits(_data(request).get('limits'))
+            answer = subscriptions.change_quote(subscription, new)
         except subscriptions.SubscriptionError as err:
             _fail(err)
 
@@ -142,29 +140,10 @@ class SubscriptionChangeView(APIView):
     def post(self, request):
         subscription = _required(request)
         try:
-            new, way, data = _requested(request, subscription)
-            if way == subscriptions.UP:
-                return _created(subscriptions.upgrade(subscription, new, data.get('method') or Order.CARD))
-            if way == subscriptions.DOWN:
-                subscription = subscriptions.schedule_downgrade(subscription, new)
-                return Response({'data': subscription_payload(subscription)})
+            new = subscriptions.clean_limits(_data(request).get('limits'))
+            subscription = subscriptions.change(subscription, new)
         except subscriptions.SubscriptionError as err:
             _fail(err)
-
-        raise AppError(
-            message='Add to some resources or take from others, not both at once.'
-            if way == subscriptions.MIXED
-            else 'These are the limits you have.',
-            code='mixed_change' if way == subscriptions.MIXED else 'no_change',
-            status_code=400,
-        )
-
-
-class SubscriptionDowngradeView(APIView):
-    permission_classes = [IsAuthenticated]
-
-    def delete(self, request):
-        subscription = subscriptions.cancel_downgrade(_required(request))
 
         return Response({'data': subscription_payload(subscription)})
 

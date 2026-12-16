@@ -15,10 +15,12 @@ is then created in the cloud) or rejects (the money goes back).
                       └─> expired ──> paid               (a late `perform`)
 
 That is the first order, the one that creates the account (`kind` signup).
-After it the account has a `Subscription`: what it has paid for, and until
-when. Every later payment is an order too — a renewal — that nobody reviews:
+After it the account has a `Subscription`: its limits and a balance. Every
+later payment is an order too — a top-up (`kind` renewal) — that nobody
+reviews; its money goes on the balance, and the balance pays for the limits
+day by day (`subscriptions.charge_due`):
 
-    awaiting_payment ──> paid ──> applied   (the subscription is extended)
+    awaiting_payment ──> paid ──> applied   (the money is on the balance)
 """
 
 from django.db import models
@@ -42,10 +44,10 @@ class Order(models.Model):
     PROVISIONING = 'provisioning'
     ACTIVE = 'active'
     PROVISION_FAILED = 'provision_failed'
-    # A renewal or upgrade whose money is confirmed and on the subscription.
+    # A top-up whose money is confirmed and on the balance.
     APPLIED = 'applied'
-    # Paid, but the subscription moved since it was priced (another order went
-    # through first), so it is not applied: an operator applies or refunds it.
+    # Paid, but left to an operator (orders of the time before the balance,
+    # when a paid change could go stale; nothing is held any more).
     HELD = 'held'
 
     STATUS_CHOICES = [
@@ -64,10 +66,13 @@ class Order(models.Model):
 
     # What the order is for.
     SIGNUP = 'signup'
+    # Money onto the balance: months of the limits it was priced at (and,
+    # when those differ from the current ones, the switch to them).
     RENEWAL = 'renewal'
-    # More of some resource for the rest of the paid period, at its prorated price.
+    # More of some resource for the rest of a paid period, at its prorated
+    # price — before the balance; its money is credited like a top-up's.
     UPGRADE = 'upgrade'
-    KIND_CHOICES = [(SIGNUP, 'Sign-up'), (RENEWAL, 'Renewal'), (UPGRADE, 'Upgrade')]
+    KIND_CHOICES = [(SIGNUP, 'Sign-up'), (RENEWAL, 'Top-up'), (UPGRADE, 'Upgrade')]
     # Orders that pay into an existing subscription.
     PAID_TIME_KINDS = (RENEWAL, UPGRADE)
 
@@ -203,12 +208,16 @@ class Payment(models.Model):
 
 
 class Subscription(models.Model):
-    """A self-service account after its first order: the limits it pays for
-    each month, and the moment its paid time runs out.
+    """A self-service account after its first order: the limits it has, and
+    the money it has to pay for them.
 
-    `paid_until` only moves forward, and always from where it stood: a renewal
-    paid late still pays for the days since it lapsed (they were used), so the
-    debt is settled before any new time is bought.
+    The balance is paid into by orders and charged once a day, on the
+    customers' calendar, for that day at the limits of the moment — a month's
+    price split over the month's days, so a whole month costs the monthly
+    price. It may go below zero: that is the debt, and the next money pays it
+    first. `paid_until` is where the balance runs out — the start of the first
+    day it does not cover — kept on every movement, for the cabinet, the
+    reminders and the operators' lists.
     """
 
     # The order that created the account.
@@ -217,15 +226,15 @@ class Subscription(models.Model):
     account_name = models.CharField(max_length=64, unique=True)
     zadara_domain_id = models.CharField(max_length=64, unique=True)
 
-    # resource → quantity per month, as `orders.quotas.package` reads an order.
+    # resource → quantity, as `orders.quotas.package` reads an order.
     limits = models.JSONField(default=dict)
     paid_until = models.DateTimeField()
 
-    # A downgrade the client asked for: these limits from `pending_from` (the
-    # end of the period already paid at the current ones). Renewals are priced
-    # at them. Empty when none is scheduled.
-    pending_limits = models.JSONField(default=dict, blank=True)
-    pending_from = models.DateTimeField(null=True, blank=True)
+    # Tiyin; below zero is a debt. Only moved with a `LedgerEntry` beside it.
+    balance_tiyin = models.BigIntegerField(default=0)
+    # The last day (Asia/Tashkent) charged. Null on an account from before the
+    # balance: its first charge run turns the time it had paid into money.
+    charged_through = models.DateField(null=True, blank=True)
 
     # The last reminder sent, as "<paid_until date>:<stage>", so a daily run
     # sends each one once.
@@ -247,3 +256,50 @@ class Subscription(models.Model):
     @property
     def email(self) -> str:
         return self.applicant.email or self.origin.email
+
+
+class LedgerEntry(models.Model):
+    """One movement of a subscription's balance. The balance is the sum of
+    them; `balance_after` is the running total, for reading without adding up."""
+
+    # Time paid before the balance, turned into money once.
+    OPENING = 'opening'
+    # An order's confirmed money.
+    PAYMENT = 'payment'
+    # One day at the limits of that day.
+    CHARGE = 'charge'
+    # The rest of a day at limits raised during it.
+    CHANGE = 'change'
+    # An order's money given back (Paylov reversed it).
+    REVERSAL = 'reversal'
+    KIND_CHOICES = [
+        (OPENING, 'Opening balance'),
+        (PAYMENT, 'Payment'),
+        (CHARGE, 'Daily charge'),
+        (CHANGE, 'Limits raised'),
+        (REVERSAL, 'Payment reversed'),
+    ]
+
+    subscription = models.ForeignKey(Subscription, related_name='ledger', on_delete=models.PROTECT)
+    kind = models.CharField(max_length=16, choices=KIND_CHOICES)
+    # Signed tiyin: money in is positive, charges negative.
+    amount_tiyin = models.BigIntegerField()
+    balance_after = models.BigIntegerField()
+    # The day a charge is for.
+    day = models.DateField(null=True, blank=True)
+    order = models.ForeignKey(Order, null=True, blank=True, related_name='ledger', on_delete=models.PROTECT)
+    # The limits a charge was made at.
+    limits = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'subscription_ledger'
+        ordering = ['-created_at', '-pk']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['subscription', 'day'], condition=models.Q(kind='charge'), name='ledger_one_charge_a_day'
+            ),
+        ]
+
+    def __str__(self):
+        return f'{self.subscription_id} {self.kind} {self.amount_tiyin}'

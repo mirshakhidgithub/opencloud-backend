@@ -1,53 +1,57 @@
 """
-A self-service account's paid time, after the first order.
+A self-service account's limits and the balance that pays for them.
 
-    created   when the first order's account is ready: the package it bought,
-              paid from that moment for the months it bought
-    renewed   by the client, from the cabinet: an order for the same limits for
-              1/3/6/12 months, by card (Paylov) or — a company only — by bank
-              transfer that an operator marks as received
-    applied   once the money is confirmed, with nobody's approval: the period
-              moves forward from where it stood, so time used while unpaid is
-              paid for first (the debt), and the rest is new time
-    upgraded  more of some resources, now: the extra at today's price for what
-              is left of the paid period, and the quotas raised once it is paid
-    downgraded  fewer, from the end of the period already paid (no refund for
-              time paid at the higher limits); refused while the account uses
-              more than the new limits; renewals are priced at the new limits
-    held      a paid order whose subscription moved since it was priced (another
-              order went through first) is not applied but left to an operator
-    reversed  money Paylov gives back undoes what its order applied
-    reminded  7 and 3 days before the end, on the last day, and once it lapsed
+    created   when the first order's account is ready: the time that order
+              bought becomes the opening balance
+    charged   once a day (Asia/Tashkent): that day at the limits of the moment,
+              a month's price split over the month's days — a whole month costs
+              exactly the monthly price; the balance may go below zero, and
+              that is the debt
+    topped up by the client, from the cabinet: an order for 1/3/6/12 months of
+              some limits, by card (Paylov) or — a company only — by bank
+              transfer that an operator marks as received; once the money is
+              confirmed it goes on the balance (the debt is paid first), with
+              nobody's approval, and limits it was priced at replace the
+              current ones
+    changed   at once, either way: fewer resources are refused while the
+              account uses more, and charge less from the next day; more are
+              charged for the rest of today at once, and need a balance that
+              still pays for tomorrow — otherwise the client tops up with them
+    reversed  money Paylov gives back is taken off the balance again
+    reminded  7 and 3 days before the balance runs out, on the last day it
+              covers, and once it has run out
 
 The money is confirmed the way an operator's approval confirms it: Paylov's own
 API, asked with our credentials, says the transaction is paid. A callback alone
-is a claim made with a shared password, and extends nothing.
+is a claim made with a shared password, and moves nothing.
 """
 
 import calendar
 import logging
 import math
-from datetime import timedelta
+from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
-from django.utils.dateparse import parse_datetime
 
 from apps.billing.models import Resource
 from apps.integrations.paylov.exceptions import PaylovError
 
 from . import notify, pricing, quotas, services
-from .models import Order, Payment, Subscription
+from .models import LedgerEntry, Order, Payment, Subscription
 
 logger = logging.getLogger('payments')
 
-# Reminder days are counted on the customers' calendar, not the server's UTC.
+# Days are the customers' days, not the server's UTC ones.
 LOCAL = ZoneInfo('Asia/Tashkent')
 
 # Days before the end on which a reminder goes out; -1 is "lapsed".
 REMINDER_STAGES = (7, 3, 0, -1)
+
+# How far ahead `paid_until` is looked for: a balance worth more is "10 years".
+HORIZON_DAYS = 3660
 
 
 class SubscriptionError(Exception):
@@ -57,16 +61,6 @@ class SubscriptionError(Exception):
         self.message = message
         self.status_code = status_code
         self.details = details or {}
-
-
-def _iso(moment) -> str:
-    return moment.isoformat()
-
-
-def _same_moment(iso: str | None, moment) -> bool:
-    parsed = parse_datetime(iso) if iso else None
-
-    return parsed is not None and parsed == moment
 
 
 def add_months(moment, months: int):
@@ -85,65 +79,228 @@ def for_account(account_name: str) -> Subscription | None:
     return Subscription.objects.select_related('applicant', 'origin').filter(account_name__iexact=account_name).first()
 
 
+# -- Days and money ---------------------------------------------------------- #
+
+
+def local_day(moment=None) -> date:
+    return timezone.localtime(moment or timezone.now(), LOCAL).date()
+
+
+def day_start(day: date) -> datetime:
+    return datetime.combine(day, time(0), tzinfo=LOCAL)
+
+
+def monthly_tiyin(limits: dict) -> int:
+    """A month of `limits` at today's prices, VAT as the price list has it.
+    Raises `pricing.QuoteError` when they cannot be priced."""
+    return pricing.quote(dict(limits), 1)['amountTiyin']
+
+
+def day_charge(monthly: int, day: date) -> int:
+    """The share of a monthly price that falls on `day`. The shares of a month
+    add up to the monthly price exactly: no tiyin made or lost to rounding."""
+    days = calendar.monthrange(day.year, day.month)[1]
+
+    return monthly * day.day // days - monthly * (day.day - 1) // days
+
+
+def runs_out(balance: int, monthly: int, after: date) -> date:
+    """The first day after `after` that `balance` does not pay for in full."""
+    day = after + timedelta(days=1)
+    for _ in range(HORIZON_DAYS):
+        cost = day_charge(monthly, day)
+        if balance < cost:
+            break
+        balance -= cost
+        day += timedelta(days=1)
+
+    return day
+
+
+def _record(subscription: Subscription, kind: str, amount: int, **fields) -> LedgerEntry:
+    subscription.balance_tiyin += amount
+
+    return LedgerEntry.objects.create(
+        subscription=subscription, kind=kind, amount_tiyin=amount, balance_after=subscription.balance_tiyin, **fields
+    )
+
+
+def _refresh_paid_until(subscription: Subscription, debt_from: date | None = None) -> None:
+    """Where the balance runs out. In debt it stays at the day the debt began
+    (`debt_from`, when the caller knows it)."""
+    if subscription.charged_through is None:
+        return
+    if subscription.balance_tiyin < 0:
+        start = day_start(debt_from or subscription.charged_through)
+        if subscription.paid_until > start:
+            subscription.paid_until = start
+        return
+    try:
+        monthly = monthly_tiyin(subscription.limits)
+    except pricing.QuoteError:
+        logger.error('"%s": limits %s cannot be priced', subscription.account_name, subscription.limits)
+        return
+    subscription.paid_until = day_start(runs_out(subscription.balance_tiyin, monthly, subscription.charged_through))
+
+
+_SAVED = ['balance_tiyin', 'charged_through', 'paid_until', 'limits']
+
+
 # -- Created with the account ------------------------------------------------ #
 
 
 def create_for(order: Order) -> Subscription | None:
-    """The subscription a newly active sign-up order gives its account. Safe to
-    call twice. An order made by hand (no applicant) gets none."""
+    """The subscription a newly active sign-up order gives its account, its
+    balance opened from the months the order paid for. Safe to call twice. An
+    order made by hand (no applicant) gets none."""
     if order.kind != Order.SIGNUP or order.applicant_id is None or not order.zadara_domain_id:
         return None
 
     start = order.provisioned_at or timezone.now()
-    subscription, created = Subscription.objects.get_or_create(
-        origin=order,
-        defaults={
-            'applicant_id': order.applicant_id,
-            'account_name': order.account_name,
-            'zadara_domain_id': order.zadara_domain_id,
-            'limits': quotas.package(order),
-            'paid_until': add_months(start, order.months or 1),
-        },
-    )
-    if created:
-        logger.info('order %s: subscription for "%s" paid until %s', order.pk, order.account_name, subscription.paid_until)
+    with transaction.atomic():
+        subscription, created = Subscription.objects.get_or_create(
+            origin=order,
+            defaults={
+                'applicant_id': order.applicant_id,
+                'account_name': order.account_name,
+                'zadara_domain_id': order.zadara_domain_id,
+                'limits': quotas.package(order),
+                # From the start of the day it began on, which is charged whole.
+                'paid_until': add_months(day_start(local_day(start)), order.months or 1),
+            },
+        )
+        if created:
+            open_balance(subscription, local_day(start))
+            logger.info(
+                'order %s: subscription for "%s", balance %s, paid until %s',
+                order.pk, order.account_name, subscription.balance_tiyin, subscription.paid_until,
+            )
 
     return subscription
 
 
-# -- Renewal ----------------------------------------------------------------- #
+def open_balance(subscription: Subscription, today: date | None = None) -> bool:
+    """Turn paid time into money, once: an account from before the balance, or
+    a new one (its sign-up bought months). The days after today up to
+    `paid_until` are worth what they cost at today's prices for its limits;
+    today is taken as paid. Time already run out opens as the debt for the days
+    since. False when the limits cannot be priced: the next run tries again."""
+    if subscription.charged_through is not None:
+        return True
+    today = today or local_day()
+    try:
+        monthly = monthly_tiyin(subscription.limits)
+    except pricing.QuoteError:
+        logger.error('"%s": limits %s cannot be priced; balance not opened', subscription.account_name, subscription.limits)
+        return False
+
+    end = subscription.paid_until
+    if end > day_start(today + timedelta(days=1)):
+        amount, day = 0, today + timedelta(days=1)
+        while day_start(day) < end:
+            amount += day_charge(monthly, day)
+            day += timedelta(days=1)
+    else:
+        amount, day = 0, local_day(end)
+        if day_start(day) < end:
+            day += timedelta(days=1)   # the day it ran out on was paid in part: taken as paid
+        while day <= today:
+            amount -= day_charge(monthly, day)
+            day += timedelta(days=1)
+
+    _record(subscription, LedgerEntry.OPENING, amount, order=subscription.origin, limits=dict(subscription.limits))
+    subscription.charged_through = today
+    _refresh_paid_until(subscription)
+    subscription.save(update_fields=_SAVED)
+
+    return True
 
 
-def next_limits(subscription: Subscription) -> dict:
-    """The limits the next period is paid for: a scheduled downgrade's, or the
-    current ones."""
-    return dict(subscription.pending_limits or subscription.limits)
+# -- The daily charge -------------------------------------------------------- #
 
 
-def quote(subscription: Subscription, months: int) -> dict:
-    """The next period's limits at today's prices, for `months`."""
-    return pricing.quote(next_limits(subscription), months)
+def charge(subscription: Subscription, today: date) -> int:
+    """Charge every day from the last one charged through `today`, at the
+    current limits. Called with the subscription locked. Returns days charged."""
+    if subscription.charged_through is None:
+        open_balance(subscription, today)
+        return 0
+    if subscription.charged_through >= today:
+        return 0
+    try:
+        monthly = monthly_tiyin(subscription.limits)
+    except pricing.QuoteError:
+        logger.error('"%s": limits %s cannot be priced; not charged', subscription.account_name, subscription.limits)
+        return 0
+
+    debt_from = None
+    days = 0
+    day = subscription.charged_through + timedelta(days=1)
+    while day <= today:
+        was_paid = subscription.balance_tiyin >= 0
+        _record(subscription, LedgerEntry.CHARGE, -day_charge(monthly, day), day=day, limits=dict(subscription.limits))
+        if was_paid and subscription.balance_tiyin < 0:
+            debt_from = day
+        subscription.charged_through = day
+        days += 1
+        day += timedelta(days=1)
+
+    _refresh_paid_until(subscription, debt_from)
+    subscription.save(update_fields=_SAVED)
+
+    return days
 
 
-def renew(subscription: Subscription, months: int, method: str = Order.CARD) -> Order:
-    """An order for `months` more of the next period's limits."""
+def charge_due(now=None) -> dict:
+    """One pass, hourly: each account charged up to today. A missed run is
+    caught up by the next one, day by day."""
+    today = local_day(now)
+    charged = opened = 0
+    stale = Subscription.objects.filter(charged_through__isnull=True) | Subscription.objects.filter(
+        charged_through__lt=today
+    )
+    for pk in stale.values_list('pk', flat=True):
+        with transaction.atomic():
+            subscription = Subscription.objects.select_for_update().get(pk=pk)
+            if subscription.charged_through is None:
+                opened += open_balance(subscription, today)
+            else:
+                charged += charge(subscription, today)
+
+    return {'charged': charged, 'opened': opened}
+
+
+# -- Top-up ------------------------------------------------------------------ #
+
+
+def quote(subscription: Subscription, months: int, limits: dict | None = None) -> dict:
+    """`months` of `limits` (the current ones unless given) at today's prices."""
+    return pricing.quote(dict(limits or subscription.limits), months)
+
+
+def renew(subscription: Subscription, months: int, method: str = Order.CARD, limits: dict | None = None) -> Order:
+    """An order for `months` of money onto the balance, priced at `limits` —
+    the current ones, or new ones the account switches to once it is paid."""
     _check_method(subscription, method)
+    new = dict(limits or subscription.limits)
+    if new != subscription.limits:
+        _check_fits(subscription, new)
 
     try:
-        quoted = quote(subscription, months)
+        quoted = quote(subscription, months, new)
     except pricing.QuoteError as err:
         raise SubscriptionError('invalid_quote', err.message, 400)
 
     order = services.create_order(
         quoted['amountTiyin'],
         email=subscription.email,
-        description=f'OpenCloud: {subscription.account_name}, продление на {months} мес.',
+        description=f'OpenCloud: {subscription.account_name}, пополнение баланса на {months} мес.',
         items=quoted,
         applicant=subscription.applicant,
         account_name=subscription.account_name,
         months=months,
     )
-    return _attach(order, subscription, Order.RENEWAL, method, {'limits': next_limits(subscription)})
+    return _attach(order, subscription, Order.RENEWAL, method, {'limits': new, 'from': dict(subscription.limits)})
 
 
 def _check_method(subscription: Subscription, method: str) -> None:
@@ -199,66 +356,122 @@ def direction(current: dict, new: dict) -> str:
     return SAME
 
 
-def remaining(subscription: Subscription, now=None) -> tuple[int, int, int]:
-    """What is left of the paid period: whole calendar months, then days (a
-    started day counts) of a month that has `period_days` days."""
-    now = now or timezone.now()
-    end = subscription.paid_until
-    months = 0
-    while add_months(now, months + 1) <= end:
-        months += 1
-    anchor = add_months(now, months)
-    period_days = (add_months(anchor, 1) - anchor).days
-    days = max(math.ceil((end - anchor).total_seconds() / 86400), 0)
-    if days >= period_days:
-        months, days = months + 1, 0
+def _extra_today(subscription: Subscription, new: dict, today: date) -> int:
+    """What the rest of today costs more at `new` — today is paid at the
+    current limits already. Nothing back for fewer: the day is used."""
+    if subscription.charged_through is None or subscription.charged_through < today:
+        return 0
+    more = day_charge(monthly_tiyin(new), today) - day_charge(monthly_tiyin(subscription.limits), today)
 
-    return months, days, period_days
+    return max(more, 0)
 
 
-def _changeable(subscription: Subscription) -> None:
-    if subscription.is_overdue:
-        raise SubscriptionError('overdue', 'The paid period is over: renew first, then change the limits.')
-
-
-def upgrade_quote(subscription: Subscription, new: dict, now=None) -> dict:
-    months, days, period_days = remaining(subscription, now)
+def change_quote(subscription: Subscription, new: dict, now=None) -> dict:
+    """What switching to `new` now means: the price a month and a day before
+    and after, what today costs more, whether the balance allows it, where it
+    then runs out, what is in use above any decrease, and the top-ups at `new`."""
+    today = local_day(now)
+    way = direction(subscription.limits, new)
     try:
-        return pricing.upgrade_quote(dict(subscription.limits), new, months, days, period_days)
+        monthly_now = monthly_tiyin(subscription.limits)
+        monthly_after = monthly_tiyin(new)
+        extra = _extra_today(subscription, new, today)
+        top_ups = [
+            {'months': months, 'total': q['total'], 'amountTiyin': q['amountTiyin']}
+            for months in pricing.TERMS
+            for q in [pricing.quote(new, months)]
+        ]
     except pricing.QuoteError as err:
         raise SubscriptionError('invalid_quote', err.message, 400, {'field': err.field})
 
+    tomorrow = today + timedelta(days=1)
+    balance = subscription.balance_tiyin - extra
+    need = max(day_charge(monthly_after, tomorrow) - balance, 0) if monthly_after > monthly_now else 0
+    through = subscription.charged_through or today
 
-def upgrade(subscription: Subscription, new: dict, method: str = Order.CARD) -> Order:
-    """An order for more of some resources until the paid period ends. Applied
-    — limits and quotas raised — once its money is confirmed."""
-    _check_method(subscription, method)
-    _changeable(subscription)
-    if subscription.pending_limits:
+    return {
+        'direction': way,
+        'limits': new,
+        'monthlyNowTiyin': monthly_now,
+        'monthlyAfterTiyin': monthly_after,
+        'dailyNowTiyin': day_charge(monthly_now, tomorrow),
+        'dailyAfterTiyin': day_charge(monthly_after, tomorrow),
+        'extraTodayTiyin': extra,
+        'balanceAfterTiyin': balance,
+        'enough': need == 0,
+        'needTiyin': need,
+        'paidUntilAfter': day_start(runs_out(balance, monthly_after, through)).isoformat() if balance >= 0 else None,
+        'overLimits': over_limits(subscription, new) if way in (DOWN, MIXED) else [],
+        'topUps': top_ups,
+    }
+
+
+def _check_fits(subscription: Subscription, new: dict) -> None:
+    if direction(subscription.limits, new) not in (DOWN, MIXED):
+        return
+    problems = over_limits(subscription, new)
+    if problems:
         raise SubscriptionError(
-            'downgrade_scheduled', 'A downgrade is scheduled: cancel it before adding resources.'
+            'usage_exceeds', 'The account uses more than the new limits allow.', 409, {'overLimits': problems}
         )
-    if direction(subscription.limits, new) != UP:
-        raise SubscriptionError('not_an_upgrade', 'Only increases are paid now; decreases start next period.', 400)
 
-    quoted = upgrade_quote(subscription, new)
-    order = services.create_order(
-        quoted['amountTiyin'],
-        email=subscription.email,
-        description=f'OpenCloud: {subscription.account_name}, увеличение лимитов',
-        items=quoted,
-        applicant=subscription.applicant,
-        account_name=subscription.account_name,
-        months=quoted['months'],
-    )
 
-    return _attach(
-        order,
-        subscription,
-        Order.UPGRADE,
-        method,
-        {'from': dict(subscription.limits), 'to': new, 'paidUntil': _iso(subscription.paid_until)},
-    )
+def change(subscription: Subscription, new: dict, now=None) -> Subscription:
+    """Switch to `new` limits now, paid from the balance. Fewer are refused
+    while in use; more need a balance that, after the rest of today at them,
+    still pays for tomorrow."""
+    if direction(subscription.limits, new) == SAME:
+        raise SubscriptionError('no_change', 'These are the limits you have.', 400)
+    _check_fits(subscription, new)   # asks the cloud: before the lock, not under it
+
+    today = local_day(now)
+    with transaction.atomic():
+        subscription = Subscription.objects.select_for_update().select_related('applicant', 'origin').get(
+            pk=subscription.pk
+        )
+        if subscription.charged_through is None and not open_balance(subscription, today):
+            raise SubscriptionError('unpriced', 'The limits cannot be priced right now.', 503)
+        try:
+            monthly_after = monthly_tiyin(new)
+            raising = monthly_after > monthly_tiyin(subscription.limits)
+            extra = _extra_today(subscription, new, today)
+        except pricing.QuoteError as err:
+            raise SubscriptionError('invalid_quote', err.message, 400, {'field': err.field})
+        if raising:
+            need = day_charge(monthly_after, today + timedelta(days=1)) - (subscription.balance_tiyin - extra)
+            if need > 0:
+                raise SubscriptionError(
+                    'insufficient_balance',
+                    'The balance does not pay for the new limits: top up with them instead.',
+                    409,
+                    {'needTiyin': need},
+                )
+        _switch(subscription, new, extra)
+
+    return subscription
+
+
+def _switch(subscription: Subscription, new: dict, extra: int, order: Order | None = None) -> None:
+    """Put `new` limits on a locked subscription, charging `extra` for today."""
+    previous = dict(subscription.limits)
+    if extra:
+        _record(subscription, LedgerEntry.CHANGE, -extra, day=subscription.charged_through, order=order, limits=dict(new))
+    subscription.limits = dict(new)
+    _refresh_paid_until(subscription)
+    subscription.save(update_fields=_SAVED)
+    transaction.on_commit(lambda: _limits_changed(subscription, previous))
+    logger.info('"%s": limits %s (were %s), today +%s', subscription.account_name, new, previous, extra)
+
+
+def _limits_changed(subscription: Subscription, previous: dict) -> None:
+    _enqueue_quota_sync(subscription.origin_id)
+    notify.limits_changed(subscription, previous)
+
+
+def _enqueue_quota_sync(order_id: int) -> None:
+    from .tasks import sync_account_quotas
+
+    sync_account_quotas.delay(order_id)
 
 
 def usage(subscription: Subscription) -> dict:
@@ -306,95 +519,15 @@ def over_limits(subscription: Subscription, new: dict) -> list[dict]:
     ]
 
 
-def schedule_downgrade(subscription: Subscription, new: dict) -> Subscription:
-    """Fewer resources from the end of the period already paid. Refused while
-    the account uses more than the new limits allow: the client frees them first."""
-    _changeable(subscription)
-    if direction(subscription.limits, new) != DOWN:
-        raise SubscriptionError('not_a_downgrade', 'Only decreases are scheduled; increases are paid now.', 400)
-
-    problems = over_limits(subscription, new)
-    if problems:
-        raise SubscriptionError(
-            'usage_exceeds', 'The account uses more than the new limits allow.', 409, {'overLimits': problems}
-        )
-
-    subscription.pending_limits = new
-    subscription.pending_from = subscription.paid_until
-    subscription.save(update_fields=['pending_limits', 'pending_from'])
-    logger.info('"%s": downgrade to %s from %s', subscription.account_name, new, subscription.pending_from)
-    transaction.on_commit(lambda: notify.downgrade_scheduled(subscription))
-
-    return subscription
-
-
-def cancel_downgrade(subscription: Subscription) -> Subscription:
-    if subscription.pending_limits:
-        subscription.pending_limits = {}
-        subscription.pending_from = None
-        subscription.save(update_fields=['pending_limits', 'pending_from'])
-        logger.info('"%s": scheduled downgrade cancelled', subscription.account_name)
-
-    return subscription
-
-
-def apply_due_downgrades(now=None) -> int:
-    """Switch every scheduled downgrade whose date has come. Hourly."""
-    now = now or timezone.now()
-    switched = 0
-    for pk in Subscription.objects.filter(pending_from__lte=now).exclude(pending_limits={}).values_list('pk', flat=True):
-        with transaction.atomic():
-            subscription = Subscription.objects.select_for_update().get(pk=pk)
-            if not subscription.pending_limits or subscription.pending_from > now:
-                continue
-            previous = dict(subscription.limits)
-            subscription.limits = dict(subscription.pending_limits)
-            subscription.pending_limits = {}
-            subscription.pending_from = None
-            subscription.save(update_fields=['limits', 'pending_limits', 'pending_from'])
-            transaction.on_commit(lambda s=subscription, p=previous: _limits_changed(s, p, notify.downgrade_applied))
-        switched += 1
-        logger.info('"%s": downgraded to %s', subscription.account_name, subscription.limits)
-
-    return switched
-
-
-def _limits_changed(subscription: Subscription, previous: dict, notice) -> None:
-    _enqueue_quota_sync(subscription.origin_id)
-    notice(subscription, previous)
-
-
-def _enqueue_quota_sync(order_id: int) -> None:
-    from .tasks import sync_account_quotas
-
-    sync_account_quotas.delay(order_id)
-
-
 # -- Money in ---------------------------------------------------------------- #
 
 
-def _stale(order: Order, subscription: Subscription) -> str | None:
-    """Why this order no longer fits the subscription it was priced against,
-    or None. Orders made before `basis` existed are taken as they are."""
-    basis = order.basis or {}
-    if order.kind == Order.RENEWAL:
-        if 'limits' in basis and basis['limits'] != next_limits(subscription):
-            return 'the limits changed since the renewal was priced'
-    elif order.kind == Order.UPGRADE:
-        if basis.get('from') != subscription.limits:
-            return 'the limits changed since the upgrade was priced'
-        if not _same_moment(basis.get('paidUntil'), subscription.paid_until):
-            return 'the paid period changed since the upgrade was priced'
-
-    return None
-
-
 def apply(order_id: int) -> Order | None:
-    """Put a paid renewal's months, or an upgrade's limits, on its subscription,
-    once. Only on money confirmed: Paylov's API for a card, an operator for a
-    transfer. An order priced against a subscription that has moved since is
-    held for an operator instead — applying it would give more than was paid
-    for, or charge for what is already there."""
+    """Put a paid order's money on its subscription's balance, once — and, when
+    it was priced at other limits than the account had, switch to them, unless
+    the limits moved since (then the money alone goes on, and the client
+    changes them from the cabinet). Only on money confirmed: Paylov's API for a
+    card, an operator for a transfer."""
     with transaction.atomic():
         order = Order.objects.select_for_update().filter(pk=order_id).first()
         if order is None or order.kind not in Order.PAID_TIME_KINDS or order.status != Order.PAID:
@@ -403,71 +536,64 @@ def apply(order_id: int) -> Order | None:
         if payment is None or not payment.verified_at:
             return None
 
-        subscription = Subscription.objects.select_for_update().get(pk=order.subscription_id)
-        reason = _stale(order, subscription)
-        if reason:
-            order.status = Order.HELD
-            order.save(update_fields=['status'])
-            transaction.on_commit(lambda: notify.order_held(order, subscription, reason))
-            logger.warning('order %s: paid but held — %s', order.pk, reason)
-            return order
+        subscription = Subscription.objects.select_for_update().select_related('applicant', 'origin').get(
+            pk=order.subscription_id
+        )
+        today = local_day()
+        if subscription.charged_through is None:
+            open_balance(subscription, today)
+        was_in_debt = subscription.balance_tiyin < 0
 
-        if order.kind == Order.RENEWAL:
-            before = subscription.paid_until
-            subscription.paid_until = add_months(before, order.months)
-            subscription.save(update_fields=['paid_until'])
-            order.basis = {**order.basis, 'applied': {'before': _iso(before), 'after': _iso(subscription.paid_until)}}
-            transaction.on_commit(
-                lambda: notify.renewal_applied(order, subscription, was_overdue=before <= order.paid_at)
-            )
-            logger.info(
-                'order %s: "%s" paid until %s (was %s)',
-                order.pk, subscription.account_name, subscription.paid_until, before,
-            )
-        else:
-            previous = dict(subscription.limits)
-            subscription.limits = dict(order.basis['to'])
-            subscription.save(update_fields=['limits'])
-            order.basis = {**order.basis, 'applied': {'limits': dict(subscription.limits)}}
-            transaction.on_commit(lambda: _limits_changed(subscription, previous, notify.upgrade_applied))
-            logger.info('order %s: "%s" limits %s (were %s)', order.pk, subscription.account_name, subscription.limits, previous)
+        _record(subscription, LedgerEntry.PAYMENT, order.amount_tiyin, order=order)
+        basis = order.basis or {}
+        target = basis.get('to') or basis.get('limits')
+        switched = False
+        if target and basis.get('from') and target != basis['from']:
+            if subscription.limits == basis['from']:
+                try:
+                    extra = _extra_today(subscription, target, today)
+                except pricing.QuoteError:
+                    extra = 0
+                _switch(subscription, target, extra, order)
+                switched = True
+            else:
+                logger.warning('order %s: limits moved since it was priced; money credited, limits kept', order.pk)
+        if not switched:
+            _refresh_paid_until(subscription)
+            subscription.save(update_fields=_SAVED)
 
+        order.basis = {**basis, 'applied': {'balanceAfter': subscription.balance_tiyin, 'limitsSwitched': switched}}
         order.status = Order.APPLIED
         order.save(update_fields=['status', 'basis'])
+        transaction.on_commit(lambda: notify.topup_applied(order, subscription, was_in_debt=was_in_debt))
+        logger.info(
+            'order %s: "%s" +%s, balance %s, paid until %s',
+            order.pk, subscription.account_name, order.amount_tiyin, subscription.balance_tiyin, subscription.paid_until,
+        )
 
     return order
 
 
 def reverse(order: Order) -> None:
-    """Paylov gave an applied order's money back: undo what it applied. Called
-    by the cancel webhook inside its transaction, the order locked. Exact when
-    nothing moved the subscription since; otherwise the best undo is made and
-    an operator is told to look."""
+    """Paylov gave an applied order's money back: take it off the balance
+    again. Limits it switched to stay — the balance pays for them, or runs
+    out. Called by the cancel webhook inside its transaction, the order locked."""
     if order.status != Order.APPLIED or order.subscription_id is None:
         return
 
-    subscription = Subscription.objects.select_for_update().get(pk=order.subscription_id)
-    applied = (order.basis or {}).get('applied') or {}
-    exact = True
-    if order.kind == Order.RENEWAL:
-        if _same_moment(applied.get('after'), subscription.paid_until) and applied.get('before'):
-            subscription.paid_until = parse_datetime(applied['before'])
-        else:
-            subscription.paid_until = add_months(subscription.paid_until, -order.months)
-            exact = False
-        subscription.save(update_fields=['paid_until'])
-    elif order.kind == Order.UPGRADE:
-        if subscription.limits == applied.get('limits', order.basis.get('to')):
-            subscription.limits = dict(order.basis['from'])
-            subscription.save(update_fields=['limits'])
-            transaction.on_commit(lambda: _enqueue_quota_sync(subscription.origin_id))
-        else:
-            exact = False
+    subscription = Subscription.objects.select_for_update().select_related('applicant', 'origin').get(
+        pk=order.subscription_id
+    )
+    if subscription.charged_through is None:
+        open_balance(subscription)
+    _record(subscription, LedgerEntry.REVERSAL, -order.amount_tiyin, order=order)
+    _refresh_paid_until(subscription)
+    subscription.save(update_fields=_SAVED)
 
     order.status = Order.PAYMENT_CANCELLED
     order.save(update_fields=['status'])
-    transaction.on_commit(lambda: notify.payment_reversed(order, subscription, exact=exact))
-    logger.warning('order %s: payment reversed; undone %s', order.pk, 'exactly' if exact else 'approximately')
+    transaction.on_commit(lambda: notify.payment_reversed(order, subscription))
+    logger.warning('order %s: payment reversed; balance %s', order.pk, subscription.balance_tiyin)
 
 
 def settle(order_id: int) -> Order | None:

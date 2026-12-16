@@ -193,15 +193,17 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'orders.sync_quotas',
         'schedule': crontab(minute='*/15'),
     },
-    # Paid time running out: 7 and 3 days before, the last day, once lapsed.
+    # The balance running out: 7 and 3 days before, the last day, once it has.
     # 04:00 UTC is 09:00 in Tashkent.
     'subscription-reminders': {
         'task': 'orders.subscription_reminders',
         'schedule': crontab(hour=4, minute=0),
     },
-    # Scheduled downgrades whose date has come: the limits drop, then the quotas.
-    'subscription-downgrades': {
-        'task': 'orders.subscription_downgrades',
+    # Each self-service account's balance charged for the day (Tashkent days:
+    # the 19:07 UTC run is the first of a new day there). Hourly, so a missed
+    # run is caught up within the hour.
+    'subscription-charges': {
+        'task': 'orders.subscription_charges',
         'schedule': crontab(minute=7),
     },
 }

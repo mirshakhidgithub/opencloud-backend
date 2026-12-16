@@ -7,11 +7,29 @@ string for display. No floats: they would round a tiyin away sooner or later.
 from apps.billing.models import Resource
 
 from . import quotas
-from .models import Order, Payment, Subscription
+from .models import LedgerEntry, Order, Payment, Subscription
 
 
 def money(tiyin: int) -> str:
     return f'{tiyin // 100}.{tiyin % 100:02d}'
+
+
+def signed_money(tiyin: int) -> str:
+    return ('-' if tiyin < 0 else '') + money(abs(tiyin))
+
+
+def ledger_payload(entry: LedgerEntry) -> dict:
+    return {
+        'id': entry.pk,
+        'kind': entry.kind,
+        'amountTiyin': entry.amount_tiyin,
+        'amount': signed_money(entry.amount_tiyin),
+        'balanceAfterTiyin': entry.balance_after,
+        'day': entry.day.isoformat() if entry.day else None,
+        'orderId': entry.order_id,
+        'limits': entry.limits or None,
+        'createdAt': _at(entry.created_at),
+    }
 
 
 def _at(value):
@@ -46,7 +64,8 @@ def order_payload(order: Order, *, operator: bool = False) -> dict:
         'accountName': order.account_name,
         'months': order.months,
         'items': order.items,
-        # An upgrade's limits before and after (`from`, `to`); a renewal's `limits`.
+        # The limits it was priced at (`limits`; an old upgrade's `to`), and the
+        # account's when it was ordered (`from`).
         'change': {k: v for k, v in (order.basis or {}).items() if k in ('from', 'to', 'limits')} or None,
         'amountTiyin': order.amount_tiyin,
         'amount': money(order.amount_tiyin),
@@ -129,8 +148,9 @@ def subscription_payload(subscription: Subscription, *, operator: bool = False) 
         'paidUntil': _at(subscription.paid_until),
         'daysLeft': days_left(subscription),
         'overdue': subscription.is_overdue,
-        'pendingLimits': subscription.pending_limits or None,
-        'pendingFrom': _at(subscription.pending_from),
+        'balanceTiyin': subscription.balance_tiyin,
+        'balance': signed_money(subscription.balance_tiyin),
+        'chargedThrough': subscription.charged_through.isoformat() if subscription.charged_through else None,
     }
     if operator:
         data.update(

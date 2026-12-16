@@ -10,8 +10,10 @@ Orders waiting for an operator (`/api/v1/platform/orders*`).
                                       rejected order's refund that failed
     POST orders/<id>/transfer-received {reference}
                                       OWNER/FINANCE — a renewal paid by bank
-                                      transfer; applies it to the subscription
-    GET  subscriptions?overdue=1      self-service accounts and their paid time
+                                      top-up; puts its money on the balance
+    GET  subscriptions?overdue=1      self-service accounts, their balance and
+                                      where it runs out (overdue: in debt)
+    GET  subscriptions/<id>/ledger    one account's balance movements
 
 Every decision lands in the action log, failures included.
 """
@@ -23,7 +25,7 @@ from apps.common.exceptions import AppError
 from apps.common.pagination import EnvelopePagination
 from apps.orders import review, subscriptions
 from apps.orders.models import Order, Subscription
-from apps.orders.serializers import order_payload, payment_payload, subscription_payload
+from apps.orders.serializers import ledger_payload, order_payload, payment_payload, subscription_payload
 
 from . import services
 from .authentication import PlatformAPIView
@@ -207,3 +209,17 @@ class SubscriptionsView(PlatformAPIView):
         page = paginator.paginate_queryset(qs, request, view=self)
 
         return paginator.get_paginated_response([subscription_payload(s, operator=True) for s in page])
+
+
+class SubscriptionLedgerView(PlatformAPIView):
+    permission_classes = [IsPlatformAdmin]
+
+    def get(self, request, subscription_id: int):
+        subscription = Subscription.objects.filter(pk=subscription_id).first()
+        if subscription is None:
+            raise AppError(message='No such subscription.', code='not_found', status_code=404)
+
+        paginator = EnvelopePagination()
+        page = paginator.paginate_queryset(subscription.ledger.order_by('-created_at', '-pk'), request, view=self)
+
+        return paginator.get_paginated_response([ledger_payload(e) for e in page])

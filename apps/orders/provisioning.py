@@ -295,8 +295,8 @@ def _sync_one(order: Order, token: str, vms, volumes, project_ids) -> bool:
 
 
 def sync_account(order_id: int) -> dict | None:
-    """One account's quotas, now — after its paid limits changed (an upgrade
-    paid, a downgrade come due, either reversed) rather than at the next sweep."""
+    """One account's quotas, now — after its limits changed (raised or
+    lowered by the client) rather than at the next sweep."""
     order = Order.objects.filter(pk=order_id, status=Order.ACTIVE).exclude(zadara_domain_id='').first()
     if order is None:
         return None
