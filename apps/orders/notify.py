@@ -247,7 +247,7 @@ def payment_reversed(order: Order, subscription) -> None:
 
 def _pay_url() -> str:
     # The e-mail sign-in: a suspended account cannot sign in to the cloud.
-    return f'{settings.FRONTEND_BASE_URL.rstrip("/")}/orders'
+    return f'{settings.FRONTEND_BASE_URL.rstrip("/")}/signup'
 
 
 def account_suspended(subscription) -> None:

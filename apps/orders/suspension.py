@@ -16,7 +16,7 @@ While suspended, the balance is not charged: the account is not used, and the
 debt does not grow. Charging starts again the day after it is resumed.
 
 The client, being unable to sign in to the cloud, pays from the e-mail sign-in
-(`/signup` → `/orders`) — the same one the first order was placed from.
+(`/signup`) — the same one the first order was placed from.
 
 The wanted state lives on the subscription (`suspended_at`) and is set in the
 database first; bringing the cloud to it is the worker's (`sync`), which
