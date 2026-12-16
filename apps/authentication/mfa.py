@@ -17,6 +17,11 @@ from .vault import fernet
 TTL_SECONDS = 4 * 60
 
 _KEY_PREFIX = 'mfa_receipt:'
+_TRIES_PREFIX = 'mfa_tries:'
+
+# Codes tried on one ticket. A six-digit code is a million guesses; five tries
+# and then a fresh password is the usual bargain.
+MAX_ATTEMPTS = 5
 
 
 def issue(account: str, username: str, project: str | None, receipt: str) -> str:
@@ -51,5 +56,21 @@ def load(ticket: str) -> dict | None:
     return {**entry, 'receipt': receipt}
 
 
+def spend_attempt(ticket: str) -> bool:
+    """Count one code tried on this ticket. False once the tries are used up:
+    the ticket is then gone and the sign-in starts again from the password."""
+    key = f'{_TRIES_PREFIX}{ticket}'
+    cache.add(key, 0, timeout=TTL_SECONDS)
+    try:
+        tries = cache.incr(key)
+    except ValueError:  # expired between the two calls
+        cache.set(key, 1, timeout=TTL_SECONDS)
+        tries = 1
+    if tries > MAX_ATTEMPTS:
+        revoke(ticket)
+        return False
+    return True
+
+
 def revoke(ticket: str) -> None:
-    cache.delete(f'{_KEY_PREFIX}{ticket}')
+    cache.delete_many([f'{_KEY_PREFIX}{ticket}', f'{_TRIES_PREFIX}{ticket}'])

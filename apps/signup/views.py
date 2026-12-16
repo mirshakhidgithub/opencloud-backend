@@ -22,6 +22,8 @@ from django.core.mail import send_mail
 from django.core.validators import validate_email
 from django.db import IntegrityError, transaction
 from django.utils import timezone
+from django.utils.decorators import method_decorator
+from django.views.decorators.csrf import csrf_protect
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -34,6 +36,7 @@ from apps.orders import pricing
 from apps.orders import services as order_services
 from apps.orders.models import Order
 from apps.orders.serializers import order_payload
+from apps.common.net import client_ip
 
 from . import codes
 from .authentication import ApplicantAPIView, end_session, start_session
@@ -60,10 +63,21 @@ TEXT_FIELDS = {
 # An order in one of these blocks placing another: one account per applicant.
 OPEN_ORDER_STATUSES = (Order.PAID, Order.APPROVED, Order.PROVISIONING, Order.ACTIVE, Order.PROVISION_FAILED)
 
+# Who the client is, as it goes on the contract and decides how a debt is
+# handled (a person is stopped automatically, a company by hand). Once an
+# order is paid only an operator changes these: otherwise a person could turn
+# into a company and never be stopped, or rewrite whom the contract is with.
+LOCKED_ONCE_PAID = {
+    'kind': 'kind',
+    'legalName': 'legal_name',
+    'taxId': 'tax_id',
+    'address': 'address',
+    'director': 'director',
+}
 
-def _client_ip(request) -> str:
-    forwarded = request.META.get('HTTP_X_FORWARDED_FOR', '')
-    return forwarded.split(',')[0].strip() if forwarded else request.META.get('REMOTE_ADDR', '')
+
+def _has_paid_order(applicant: Applicant) -> bool:
+    return applicant.orders.filter(status__in=OPEN_ORDER_STATUSES).exists()
 
 
 def _email(raw) -> str:
@@ -88,6 +102,7 @@ def applicant_payload(applicant: Applicant) -> dict:
         'director': applicant.director,
         'accountName': applicant.account_name,
         'missingForOrder': [_camel(f) for f in applicant.missing_for_order()],
+        'lockedFields': [*LOCKED_ONCE_PAID, 'accountName'] if _has_paid_order(applicant) else [],
     }
 
 
@@ -106,7 +121,7 @@ class StartView(APIView):
     def post(self, request):
         email = _email(request.data.get('email'))
 
-        ip_key = f'signup_start_ip:{_client_ip(request)}'
+        ip_key = f'signup_start_ip:{client_ip(request)}'
         cache.add(ip_key, 0, timeout=3600)
         try:
             attempts = cache.incr(ip_key)
@@ -133,6 +148,9 @@ class StartView(APIView):
         return Response({'data': {'detail': 'If the address is valid, a code is on its way.', 'resendAfter': codes.RESEND_SECONDS}})
 
 
+# Anonymous, so DRF would skip the CSRF check: without it another site could
+# sign a visitor's browser in to an account of its choosing (login CSRF).
+@method_decorator(csrf_protect, name='dispatch')
 class VerifyView(APIView):
     authentication_classes = []
     permission_classes = [AllowAny]
@@ -167,6 +185,14 @@ class MeView(ApplicantAPIView):
         applicant: Applicant = request.user
         data = request.data if isinstance(request.data, dict) else {}
         errors: dict[str, str] = {}
+
+        if _has_paid_order(applicant):
+            # The form sends every field back; only a real change is refused.
+            for key, field in LOCKED_ONCE_PAID.items():
+                if key in data and self._normalized(key, data.get(key)) != getattr(applicant, field):
+                    errors[key] = 'Fixed once an order is paid. Ask support to change it.'
+            if errors:
+                raise AppError(message='Some fields need fixing.', code='validation_error', status_code=400, details=errors)
 
         if 'kind' in data:
             kind = str(data.get('kind') or '')
@@ -235,6 +261,11 @@ class MeView(ApplicantAPIView):
             )
 
         return Response({'data': applicant_payload(applicant)})
+
+    @staticmethod
+    def _normalized(key: str, raw) -> str:
+        value = str(raw or '')
+        return re.sub(r'\s', '', value) if key == 'taxId' else value.strip()
 
     @staticmethod
     def _account_name_problem(applicant: Applicant, name: str) -> str | None:

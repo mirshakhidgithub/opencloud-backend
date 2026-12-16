@@ -238,7 +238,10 @@ def provision(order_id: int) -> Order | None:
 
     _save(order, status=Order.ACTIVE, provision_step='done', provisioned_at=timezone.now())
     logger.info('order %s: account "%s" is active', order.pk, order.account_name)
-    subscriptions.create_for(order)
+    subscription = subscriptions.create_for(order)
+    if subscription is not None and subscriptions.signup_payment_gone(order):
+        # Paylov gave the money back while the account was being created.
+        subscriptions.reverse_signup(order)
 
     invited = _invite(order)
     notify.account_ready(order, invited=invited)

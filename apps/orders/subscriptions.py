@@ -612,6 +612,37 @@ def reverse(order: Order) -> None:
     logger.warning('order %s: payment reversed; balance %s', order.pk, subscription.balance_tiyin)
 
 
+def reverse_signup(order: Order) -> Subscription | None:
+    """Paylov gave back the money of a sign-up order whose account exists: what
+    it paid for opened the balance, so it comes off the balance again and the
+    account goes the way of any debtor. Once only; None when there is no
+    account (yet)."""
+    if order.kind != Order.SIGNUP:
+        return None
+    with transaction.atomic():
+        subscription = Subscription.objects.select_for_update().filter(origin=order).first()
+        if subscription is None:
+            return None
+        if LedgerEntry.objects.filter(subscription=subscription, order=order, kind=LedgerEntry.REVERSAL).exists():
+            return subscription
+        if subscription.charged_through is None:
+            open_balance(subscription)
+        _record(subscription, LedgerEntry.REVERSAL, -order.amount_tiyin, order=order)
+        _refresh_paid_until(subscription)
+        subscription.save(update_fields=_SAVED)
+    logger.warning(
+        'order %s: sign-up payment reversed; "%s" balance %s',
+        order.pk, subscription.account_name, subscription.balance_tiyin,
+    )
+
+    return subscription
+
+
+def signup_payment_gone(order: Order) -> bool:
+    """Every payment of this order has been given back."""
+    return order.payments.exists() and not order.payments.filter(cancelled_at__isnull=True).exists()
+
+
 def settle(order_id: int) -> Order | None:
     """Confirm a paid renewal with Paylov and apply it. Run after the callback
     and again by the periodic verifier until it goes through."""

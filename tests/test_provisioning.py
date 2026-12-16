@@ -24,6 +24,7 @@ from apps.orders import provisioning, review, services
 from apps.orders.models import Order
 from apps.platform_admin.models import OPS
 from apps.signup.models import Applicant
+from conftest import paylov_record
 
 PACKAGE = {
     'lines': [
@@ -454,7 +455,7 @@ def test_approval_queues_the_account_creation(client, platform_client, db, monke
 
     queued = []
     monkeypatch.setattr(review, 'enqueue_provisioning', lambda order_id: queued.append(order_id))
-    monkeypatch.setattr(paylov, 'get_transaction', lambda tx: {'id': tx, 'status': 'payed'})
+    monkeypatch.setattr(paylov, 'get_transaction', lambda tx: paylov_record(tx))
     order = services.create_order(10_000_00, email='c@acme.uz', account_name='acme', items=PACKAGE)
     services.perform({'transaction_id': '9bd1a92b-5cce-47c8-a2df-99a20836ab9e', 'account': {'order_id': order.pk},
                       'amount': 10_000, 'amount_tiyin': 10_000_00, 'currency': 860})

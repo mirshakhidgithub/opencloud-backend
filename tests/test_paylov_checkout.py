@@ -23,6 +23,7 @@ from apps.integrations.paylov import client as paylov
 from apps.integrations.paylov.exceptions import PaylovError
 from apps.orders import services, tasks
 from apps.orders.models import Order, Payment
+from conftest import paylov_record
 
 URL = '/api/v1/payments/paylov/callback'
 TX = '9bd1a92b-5cce-47c8-a2df-99a20836ab9e'
@@ -379,7 +380,7 @@ def paid(client, order):
 
 
 def test_verifier_confirms_a_payment_paylov_has_as_paid(paid, monkeypatch):
-    monkeypatch.setattr(paylov, 'get_transaction', lambda tx: {'id': tx, 'status': 'payed'})
+    monkeypatch.setattr(paylov, 'get_transaction', lambda tx: paylov_record(tx))
 
     result = tasks.verify_payments()
 

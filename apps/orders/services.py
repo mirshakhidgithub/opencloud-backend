@@ -298,7 +298,11 @@ def cancel(params: dict) -> Answer:
             .first()
         )
         if payment is None:
-            logger.error('paylov cancel: transaction %s is not one we recorded (params %s)', transaction_id, params)
+            logger.error(
+                'paylov cancel: transaction %s is not one we recorded (params %s)',
+                transaction_id,
+                sorted(str(key)[:40] for key in params)[:20],
+            )
             return _ok()
         if payment.cancelled_at:
             return _ok()  # delivered again
@@ -319,6 +323,20 @@ def cancel(params: dict) -> Answer:
                 from . import subscriptions
 
                 subscriptions.reverse(order)
+            elif order.kind == Order.SIGNUP and order.status in (Order.APPROVED, Order.PROVISION_FAILED):
+                # Not being created right now: it never will be.
+                order.status = Order.PAYMENT_CANCELLED
+                order.save(update_fields=['status'])
+                transaction.on_commit(lambda: notify.signup_payment_reversed(order))
+            elif order.kind == Order.SIGNUP and order.status == Order.PROVISIONING:
+                # Creation cannot be stopped half way; it takes the money off
+                # the new balance when it finishes (provisioning.provision).
+                transaction.on_commit(lambda: notify.signup_payment_reversed(order))
+            elif order.kind == Order.SIGNUP and order.status == Order.ACTIVE:
+                from . import subscriptions
+
+                subscription = subscriptions.reverse_signup(order)
+                transaction.on_commit(lambda: notify.signup_payment_reversed(order, subscription))
         elif not payment.is_duplicate:
             # The payment that settled the order is gone but a duplicate is still
             # held: that one now pays for the order instead of awaiting a refund.
@@ -348,8 +366,22 @@ def verify_payment(payment: Payment) -> Payment:
     payment.checked_at = now
     payment.provider_status = str((record or {}).get('status') or 'not_found')[:32]
 
+    mismatch = _record_mismatch(payment, record) if record is not None else None
+
     if record is None:
         logger.error('paylov verify: transaction %s (order %s) unknown to Paylov', payment.transaction_id, payment.order_id)
+    elif mismatch:
+        # Paylov has the transaction, but for another order or another sum: a
+        # callback with the right password and a real transaction id of some
+        # other, cheaper payment. Never counted as paid; operators look.
+        logger.error(
+            'paylov verify: transaction %s does not match order %s (%s); not counted as paid',
+            payment.transaction_id,
+            payment.order_id,
+            mismatch,
+        )
+        payment.provider_status = 'mismatch'
+        payment.verified_at = None
     elif payment.provider_status == PAYLOV_PAID:
         payment.verified_at = payment.verified_at or now
     elif payment.provider_status in PAYLOV_REVERSED:
@@ -363,6 +395,29 @@ def verify_payment(payment: Payment) -> Payment:
     payment.save(update_fields=['checked_at', 'provider_status', 'verified_at'])
 
     return payment
+
+
+def _record_mismatch(payment: Payment, record: dict) -> str | None:
+    """Why Paylov's record is not this payment, or None when it is.
+
+    The callback names the order and the sum; Paylov's own record must say the
+    same, or a real transaction for 1 000 sum could pay a 1 000 000 order.
+    """
+    amount = _int(record.get('amount_in_tiyin'))
+    if amount != payment.amount_tiyin:
+        return f'amount {amount} at Paylov, {payment.amount_tiyin} recorded'
+
+    account = record.get('account')
+    entries = account if isinstance(account, list) else []
+    order_ids = {
+        str(entry.get('value')).strip()
+        for entry in entries
+        if isinstance(entry, dict) and entry.get('name') == 'order_id'
+    }
+    if order_ids != {str(payment.order_id)}:
+        return f'order {sorted(order_ids) or "none"} at Paylov'
+
+    return None
 
 
 def payments_to_verify():

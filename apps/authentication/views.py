@@ -3,7 +3,7 @@
 from django.conf import settings
 from django.contrib.auth import login, logout
 from django.utils.decorators import method_decorator
-from django.views.decorators.csrf import ensure_csrf_cookie
+from django.views.decorators.csrf import csrf_protect, ensure_csrf_cookie
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -39,6 +39,10 @@ _STATUS_BY_CODE = {
 
 
 def _raise_from_zadara(err: ZadaraError):
+    # "No such account" would tell a stranger which account names exist; to
+    # them it is the same wrong sign-in as a bad password.
+    if err.code == 'account_not_found':
+        raise AppError(message='Invalid account, username or password', code='invalid_credentials', status_code=401)
     raise AppError(message=err.message, code=err.code, status_code=_STATUS_BY_CODE.get(err.code, 502))
 
 
@@ -52,6 +56,9 @@ class CsrfView(APIView):
         return Response({'data': {'detail': 'ok'}})
 
 
+# Anonymous, so DRF would skip the CSRF check: without it another site could
+# sign a visitor's browser in to an account of its choosing (login CSRF).
+@method_decorator(csrf_protect, name='dispatch')
 class LoginView(APIView):
     permission_classes = [AllowAny]
 
@@ -138,6 +145,12 @@ class LoginView(APIView):
             )
         if account.casefold() != ticket['account'].casefold() or username.casefold() != ticket['username'].casefold():
             raise AppError(message='Please start the sign-in again.', code='mfa_expired', status_code=401)
+        if not mfa.spend_attempt(mfa_token):
+            raise AppError(
+                message='Too many wrong codes. Enter your password again.',
+                code='mfa_expired',
+                status_code=401,
+            )
 
         try:
             result = zadara_auth.authenticate_totp(

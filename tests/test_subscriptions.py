@@ -27,6 +27,7 @@ from apps.orders import pricing, provisioning, review, services, subscriptions
 from apps.orders.models import LedgerEntry, Order, Payment, Subscription
 from apps.platform_admin.models import FINANCE, OPS
 from apps.signup.models import Applicant
+from conftest import paylov_record
 
 PRICES = {
     Resource.VCPU: Decimal('46000'),
@@ -69,7 +70,7 @@ def subscription(priced):
 
 @pytest.fixture
 def paylov_confirms(monkeypatch):
-    monkeypatch.setattr(paylov, 'get_transaction', lambda tx: {'id': tx, 'status': 'payed'})
+    monkeypatch.setattr(paylov, 'get_transaction', lambda tx: paylov_record(tx))
 
 
 @pytest.fixture
@@ -233,7 +234,7 @@ def test_the_verifier_applies_it_once_paylov_confirms(client, subscription, monk
     order = subscriptions.renew(subscription, 1)
     with django_capture_on_commit_callbacks(execute=True):
         perform(client, order)
-    monkeypatch.setattr(paylov, 'get_transaction', lambda tx: {'id': tx, 'status': 'payed'})
+    monkeypatch.setattr(paylov, 'get_transaction', lambda tx: paylov_record(tx))
     before = subscription.paid_until
 
     assert tasks.verify_payments()['renewed'] == 1

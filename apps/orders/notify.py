@@ -242,6 +242,33 @@ def payment_reversed(order: Order, subscription) -> None:
     )
 
 
+def signup_payment_reversed(order: Order, subscription=None) -> None:
+    """The money for a sign-up order came back after an operator approved it."""
+    if subscription is not None:
+        state = (
+            f'Аккаунт «{subscription.account_name}» уже создан и работает: сумма заказа снята с баланса. '
+            f'{_standing(subscription)} Физлицо будет приостановлено автоматически, если не оплатит; '
+            'организацию приостановите вручную в разделе «Подписки», если нужно.'
+        )
+    elif order.status == Order.PROVISIONING:
+        state = (
+            'Аккаунт сейчас создаётся. Когда он будет готов, сумма заказа будет снята с его баланса; '
+            'проверьте его в разделе «Подписки».'
+        )
+    else:
+        state = (
+            'Аккаунт не создан и создаваться не будет. Если попытка создания уже была, '
+            'проверьте, не осталось ли в облаке частично созданного аккаунта.'
+        )
+    _send(
+        f'[OpenCloud] Оплата заказа №{order.pk} отменена в Paylov после одобрения',
+        f'Заказ №{order.pk} ({order.account_name}, {order.email}), {_sum(order)}: '
+        f'деньги вернулись клиенту.\n\n{state}',
+        list(settings.ORDER_NOTIFY_EMAILS),
+        order,
+    )
+
+
 # -- Suspension -------------------------------------------------------------- #
 
 

@@ -25,6 +25,7 @@ from apps.orders import quotas, services, subscriptions
 from apps.orders.models import LedgerEntry, Order
 from apps.orders.subscriptions import LOCAL, day_charge, day_start, local_day, monthly_tiyin
 from test_subscriptions import LIMITS, TX, make_subscription, perform, priced  # noqa: F401
+from conftest import paylov_record
 
 CALLBACK = '/api/v1/payments/paylov/callback'
 MORE = {**LIMITS, 'vcpu': 4}
@@ -58,7 +59,7 @@ def synced(monkeypatch):
 
 @pytest.fixture
 def money_in(monkeypatch):
-    monkeypatch.setattr(paylov, 'get_transaction', lambda tx: {'id': tx, 'status': 'payed'})
+    monkeypatch.setattr(paylov, 'get_transaction', lambda tx: paylov_record(tx))
     monkeypatch.setattr(services, '_enqueue_settlement', lambda order_id: subscriptions.settle(order_id))
 
 

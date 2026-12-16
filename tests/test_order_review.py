@@ -20,6 +20,7 @@ from apps.orders import services
 from apps.orders.models import Order, Payment
 from apps.platform_admin.models import FINANCE, OPS, SUPPORT, AdminAction
 from apps.signup.models import Applicant
+from conftest import paylov_record
 
 pytestmark = pytest.mark.urls('config.urls_admin')
 
@@ -55,7 +56,7 @@ def paid_order(db):
 @pytest.fixture
 def paylov_says(monkeypatch):
     def _set(status):
-        monkeypatch.setattr(paylov, 'get_transaction', lambda tx: {'id': tx, 'status': status} if status else None)
+        monkeypatch.setattr(paylov, 'get_transaction', lambda tx: paylov_record(tx, status) if status else None)
 
     return _set
 

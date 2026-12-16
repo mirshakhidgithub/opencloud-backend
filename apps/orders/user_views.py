@@ -27,6 +27,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.common.exceptions import AppError
+from apps.common.permissions import IsAdmin
 
 from . import pricing, services, subscriptions
 from .models import Order
@@ -143,7 +144,9 @@ class SubscriptionChangeQuoteView(APIView):
 
 
 class SubscriptionChangeView(APIView):
-    permission_classes = [IsAuthenticated]
+    # Bigger limits cost the account more every day: the account's own
+    # administrator decides that. Anyone may top the balance up.
+    permission_classes = [IsAdmin]
 
     def post(self, request):
         subscription = _required(request)
