@@ -9,8 +9,11 @@ from apps.audit.models import AuditLog
 from apps.audit.services import record
 from apps.authentication import vault
 from apps.common.exceptions import AppError
+from apps.integrations.zadara import launch as zadara_launch
 from apps.integrations.zadara import resources as zadara_resources
 from apps.integrations.zadara.exceptions import ZadaraError
+
+from . import launch
 
 # Zadara error code → the status we answer with.
 _STATUS_BY_CODE = {
@@ -90,6 +93,122 @@ class VmListView(APIView):
                 },
             }
         )
+
+
+class VmCreateOptionsView(APIView):
+    """GET /api/v1/user/vms/create-options — what a new machine can be made of,
+    limited to what the account has left."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        return Response({'data': launch.options(request, _token(request))})
+
+
+class VmCreateView(APIView):
+    """POST /api/v1/user/vms/create — make a machine with the user's own token.
+
+    The offer is rebuilt here rather than trusted from the browser: sizes, disk
+    and addresses are checked against what the account has left right now.
+    Audited, successful or not.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        token = _token(request)
+        offer = launch.options(request, token)
+        plan = launch.validate(request.data if isinstance(request.data, dict) else {}, offer)
+        name = plan['create']['name']
+        summary = plan['summary']
+
+        if plan['new_key']:
+            try:
+                zadara_launch.import_key_pair(token, plan['new_key']['name'], plan['new_key']['publicKey'])
+            except ZadaraError as err:
+                record(request, 'keypair.create', resource_type='keypair', resource_name=plan['new_key']['name'],
+                       outcome=AuditLog.FAILURE, error_code=err.code)
+                _fail(err, 'The cloud did not accept this SSH key')
+            record(request, 'keypair.create', resource_type='keypair', resource_name=plan['new_key']['name'])
+
+        try:
+            vm = zadara_launch.create_vm(token, **plan['create'])
+        except ZadaraError as err:
+            record(request, 'vm.create', resource_type='vm', resource_name=name, outcome=AuditLog.FAILURE,
+                   error_code=err.code, detail=summary)
+            _fail(err, 'The cloud did not create the machine')
+
+        record(request, 'vm.create', resource_type='vm', resource_id=vm['id'], resource_name=name, detail=summary)
+
+        public_ip = None
+        public_ip_status = 'none'
+        if plan['public_ip']:
+            public_ip, public_ip_status = _attach_public_ip(request, token, vm['id'], name, vm.pop('portId', None))
+        vm.pop('portId', None)
+
+        return Response(
+            {
+                'data': vm,
+                'meta': {
+                    'login': plan['login'],
+                    'publicIp': public_ip,
+                    'publicIpStatus': public_ip_status,
+                },
+            },
+            status=201,
+        )
+
+
+def _attach_public_ip(request, token: str, vm_id: str, name: str, port: str | None):
+    """(address, status): 'attached', 'pending' (no network interface yet, so
+    the client retries) or 'failed'."""
+    project_id = request.session.get('zadara_project_id')
+    port = port or launch.wait_for_port(token, vm_id)
+    if not port or not project_id:
+        return None, 'pending'
+
+    try:
+        eip = launch.attach_public_ip(token, project_id, port)
+    except ZadaraError as err:
+        record(request, 'eip.attach', resource_type='vm', resource_id=vm_id, resource_name=name,
+               outcome=AuditLog.FAILURE, error_code=err.code)
+        return None, 'failed'
+
+    record(request, 'eip.attach', resource_type='vm', resource_id=vm_id, resource_name=name,
+           detail={'publicIp': eip['publicIp']})
+    return eip['publicIp'], 'attached'
+
+
+class VmPublicIpView(APIView):
+    """POST /api/v1/user/vms/{id}/public-ip — give a machine a public address,
+    within what the account may hold."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, vm_id: str):
+        token = _token(request)
+        offer = launch.options(request, token)
+        if not offer['publicIp']['available']:
+            raise AppError(message='The account has no public addresses left.', code='limit_reached', status_code=400)
+
+        _refuse_system_vm(token, vm_id)
+        try:
+            vm = zadara_resources.get_vm(token, vm_id)
+        except ZadaraError as err:
+            _fail(err, 'Failed to load the virtual machine')
+        if vm.get('publicIps'):
+            raise AppError(message='This machine already has a public address.', code='conflict', status_code=409)
+
+        name = (request.data.get('name') or vm.get('name') or '').strip()
+        public_ip, status = _attach_public_ip(request, token, vm_id, name, None)
+        if status == 'pending':
+            raise AppError(message='The machine is not on the network yet; try again in a minute.',
+                           code='not_ready', status_code=409)
+        if status == 'failed':
+            raise AppError(message='The cloud did not attach a public address.', code='upstream_error',
+                           status_code=502)
+
+        return Response({'data': {'publicIp': public_ip}})
 
 
 class VmDetailView(APIView):

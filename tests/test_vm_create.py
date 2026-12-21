@@ -1,0 +1,441 @@
+"""
+A client makes a machine of their own, inside what the account has left.
+
+What must not happen:
+  * a size, a disk or a public address offered that the account cannot hold;
+  * a disk type the account does not pay for offered at all;
+  * the cloud's own images, installers or (until priced) Windows offered;
+  * a machine made from a request the offer did not allow — the offer is
+    rebuilt on the server, never taken from the browser;
+  * a suspended account making machines;
+  * a public address left taken when attaching it failed;
+  * a password left valid in the machine's user-data after the first sign-in.
+"""
+
+import pytest
+
+from apps.audit.models import AuditLog
+from apps.integrations.zadara import launch as cloud
+from apps.integrations.zadara import resources, service
+from apps.integrations.zadara.exceptions import ZadaraError
+from apps.orders import services
+from apps.orders.models import Order
+
+SSD, HDD, SPARE = 'vt-ssd', 'vt-hdd', 'vt-spare'
+
+
+def row(name, allocated, limit=None):
+    return {'name': name, 'allocated': allocated, 'limit': limit, 'unlimited': limit is None}
+
+
+# Paid 4 vCPU / 8 GB / 100 GB SSD / 1 Elastic IP; the DNS machine (1 core, 2 GB,
+# 4 GB SSD) on both sides; a 1 vCPU, 2 GB, 20 GB machine already runs.
+DOMAIN_ROWS = [
+    row('cores', 1 + 1, 5),
+    row('ram_mb', 2048 + 2048, 10240),
+    row('instances', 2, 5),
+    row(f'volume_megabytes_{SSD}', (4 + 20) * 1024, 104 * 1024),
+    row(f'volume_megabytes_{HDD}', 0, 0),
+    row(f'volume_megabytes_{SPARE}', 0, 0),
+]
+
+TYPES = [
+    {'name': 'z2.medium', 'vcpus': 1, 'ramMB': 2048, 'public': True, 'tags': []},
+    {'name': 'z4.medium', 'vcpus': 1, 'ramMB': 4096, 'public': True, 'tags': []},
+    {'name': 'z2.large', 'vcpus': 2, 'ramMB': 4096, 'public': True, 'tags': []},
+    {'name': 'z4.large', 'vcpus': 2, 'ramMB': 8192, 'public': True, 'tags': []},  # 8 GB: 6 left
+    {'name': 'z2.xlarge', 'vcpus': 4, 'ramMB': 8192, 'public': True, 'tags': []},  # 4 vCPU: 3 left
+    {'name': 't2.micro', 'vcpus': 1, 'ramMB': 1024, 'public': True, 'tags': []},  # not a family we offer
+    {'name': 'msit.VPC_DNS', 'vcpus': 1, 'ramMB': 2048, 'public': True, 'tags': []},
+]
+
+
+def image(id_, name, scope='public', minimum=10, state='ready', guest='linux'):
+    return cloud.normalize_image(
+        {
+            'id': id_, 'name': name, 'scope': scope, 'state': state, 'guest_os': guest,
+            'block_device_mapping': [{'boot_index': 0, 'volume_size_gib': minimum, 'disk_type': 'disk'}],
+            'managing_resource': {'resource_type': None},
+        }
+    )
+
+
+IMAGES = [
+    image('img-ubuntu', 'Public - Ubuntu Server 24.04'),
+    image('img-debian', 'Public - Debian 12', minimum=20),
+    image('img-win', 'Public - Windows 2022 Standard', minimum=40, guest='windows'),
+    image('img-dns', 'vpc-coredns-1.0-20241010-99baa15.qcow2_v1'),
+    image('img-iso', 'Debian 13.iso', scope='project'),
+    image('img-broken', 'Public - CentOS 7', state='error'),
+]
+
+SUBNETS = [
+    {'id': 'net-1', 'name': 'default', 'cidrBlock': '172.31.0.0/24', 'vpcId': 'vpc-1', 'state': 'available',
+     'isDefault': True, 'isDirect': False, 'availableIps': 250, 'projectId': 'proj-1'},
+    {'id': 'net-other', 'name': 'theirs', 'cidrBlock': '10.0.0.0/24', 'vpcId': 'vpc-9', 'state': 'available',
+     'isDefault': False, 'isDirect': False, 'availableIps': 250, 'projectId': 'proj-9'},
+]
+
+GROUPS = [
+    {'id': 'sg-default', 'name': 'default', 'vpcId': 'vpc-1', 'ingress': [], 'projectId': 'proj-1'},
+    {'id': 'sg-web', 'name': 'web', 'vpcId': 'vpc-1', 'ingress': ['tcp 22 · 0.0.0.0/0'], 'projectId': 'proj-1'},
+    {'id': 'sg-elsewhere', 'name': 'default', 'vpcId': 'vpc-2', 'ingress': [], 'projectId': 'proj-1'},
+]
+
+VOLUME_TYPES = [
+    {'id': SSD, 'name': 'ssd', 'media': 'SSD', 'available': True},
+    {'id': HDD, 'name': 'hdd', 'media': 'HDD', 'available': True},
+    {'id': SPARE, 'name': 'spare', 'media': 'SSD', 'available': True},
+    {'id': 'vt-off', 'name': 'off', 'media': 'SSD', 'available': False},
+]
+
+
+class Cloud:
+    def __init__(self):
+        self.created = []
+        self.keys = [{'name': 'laptop', 'fingerprint': 'aa:bb'}]
+        self.eips = [{'id': 'eip-old', 'projectId': 'proj-1', 'instanceId': 'vm-old', 'publicIp': '94.0.0.1'}]
+        self.ports = {}
+        self.attached = []
+        self.released = []
+        self.fail_attach = False
+        self.fail_create = None
+        self.domain_reads = []
+
+    def domain_quotas(self, token, domain_id):
+        self.domain_reads.append((token, domain_id))
+        if token != 'svc-token':
+            raise ZadaraError('forbidden', 'member', status=403)
+        return [dict(r) for r in DOMAIN_ROWS]
+
+    def create_vm(self, token, **kw):
+        if self.fail_create:
+            raise self.fail_create
+        self.created.append((token, kw))
+        self.ports['vm-new'] = 'port-1'
+        return {'id': 'vm-new', 'name': kw['name'], 'status': 'building', 'portId': None}
+
+    def import_key_pair(self, token, name, public_key):
+        self.keys.append({'name': name, 'fingerprint': 'cc'})
+        return {'name': name, 'fingerprint': 'cc'}
+
+    def allocate(self, token, project_id):
+        self.eips.append({'id': 'eip-new', 'projectId': project_id, 'instanceId': None, 'publicIp': '94.0.0.2'})
+        return {'id': 'eip-new', 'publicIp': '94.0.0.2'}
+
+    def associate(self, token, eip_id, port):
+        if self.fail_attach:
+            raise ZadaraError('upstream_error', 'no', 500)
+        self.attached.append((eip_id, port))
+
+    def release(self, token, eip_id):
+        self.released.append(eip_id)
+        self.eips = [e for e in self.eips if e['id'] != eip_id]
+
+
+@pytest.fixture
+def fake(monkeypatch):
+    c = Cloud()
+    monkeypatch.setattr(service, 'resolve_domain_id', lambda name: {'acme': 'dom-acme', 'legacy': 'dom-old'}.get(name))
+    monkeypatch.setattr(service, 'get_service_token', lambda force=False: 'svc-token')
+    monkeypatch.setattr(service, 'list_domain_projects', lambda did: {'proj-1': 'main'} if did == 'dom-acme' else {})
+    monkeypatch.setattr(resources, 'list_domain_quotas', c.domain_quotas)
+    monkeypatch.setattr(resources, 'list_subnets', lambda token: [dict(s) for s in SUBNETS])
+    monkeypatch.setattr(resources, 'list_security_groups', lambda token: [dict(g) for g in GROUPS])
+    monkeypatch.setattr(resources, 'list_volume_types', lambda token: [dict(v) for v in VOLUME_TYPES])
+    monkeypatch.setattr(resources, 'list_elastic_ips', lambda token: [dict(e) for e in c.eips])
+    monkeypatch.setattr(cloud, 'list_instance_types', lambda token: [dict(t) for t in TYPES])
+    monkeypatch.setattr(cloud, 'list_images', lambda token: [dict(i) for i in IMAGES])
+    monkeypatch.setattr(cloud, 'list_key_pairs', lambda token: [dict(k) for k in c.keys])
+    monkeypatch.setattr(cloud, 'create_vm', c.create_vm)
+    monkeypatch.setattr(cloud, 'import_key_pair', c.import_key_pair)
+    monkeypatch.setattr(cloud, 'get_raw_vm', lambda token, vm_id: {'networks': [{'port_id': c.ports.get(vm_id)}]})
+    monkeypatch.setattr(cloud, 'allocate_elastic_ip', c.allocate)
+    monkeypatch.setattr(cloud, 'associate_elastic_ip', c.associate)
+    monkeypatch.setattr(cloud, 'release_elastic_ip', c.release)
+    return c
+
+
+@pytest.fixture
+def acme(db):
+    """A self-service account that paid for 4 vCPU, 8 GB, 100 GB SSD and 2 Elastic IPs."""
+    items = {'lines': [
+        {'resource': 'vcpu', 'quantity': 4}, {'resource': 'ram_gb', 'quantity': 8},
+        {'resource': 'ssd_gb', 'quantity': 100}, {'resource': 'elastic_ip', 'quantity': 2},
+    ]}
+    order = services.create_order(1_00, email='c@acme.uz', account_name='acme', items=items)
+    Order.objects.filter(pk=order.pk).update(status=Order.ACTIVE, zadara_domain_id='dom-acme')
+    return order
+
+
+def offer(client):
+    response = client.get('/api/v1/user/vms/create-options')
+    assert response.status_code == 200, response.content
+    return response.json()['data']
+
+
+GOOD = {
+    'name': 'web-1', 'imageId': 'img-ubuntu', 'size': 'z2.large', 'volumeTypeId': SSD, 'diskGiB': 30,
+    'subnetId': 'net-1', 'keyPair': 'laptop',
+}
+
+
+def create(client, **changes):
+    body = {**GOOD, **changes}
+    body = {k: v for k, v in body.items() if v is not None}
+    return client.post('/api/v1/user/vms/create', body, content_type='application/json')
+
+
+# --- the offer ---------------------------------------------------------------
+
+
+def test_only_sizes_that_fit_what_is_left_are_offered(client, signed_in, fake, acme):
+    signed_in(account='acme')
+
+    data = offer(client)
+
+    # 3 vCPU and 6 GB left.
+    assert [s['name'] for s in data['sizes']] == ['z2.medium', 'z4.medium', 'z2.large']
+    assert data['capacity']['vcpus'] == 3
+    assert data['capacity']['ramGB'] == 6
+    assert data['blocked'] == []
+
+
+def test_only_paid_disk_types_are_offered_with_the_space_left(client, signed_in, fake, acme):
+    signed_in(account='acme')
+
+    types = offer(client)['volumeTypes']
+
+    assert [(t['id'], t['freeGiB']) for t in types] == [(SSD, 80)]
+
+
+def test_the_clouds_images_installers_and_windows_are_not_offered(client, signed_in, fake, acme):
+    signed_in(account='acme')
+
+    images = offer(client)['images']
+
+    assert [(i['id'], i['name'], i['login']) for i in images] == [
+        ('img-debian', 'Debian 12', 'debian'),
+        ('img-ubuntu', 'Ubuntu Server 24.04', 'ubuntu'),
+    ]
+
+
+def test_windows_is_offered_once_switched_on(client, signed_in, fake, acme, settings):
+    settings.VM_ALLOW_WINDOWS = True
+    signed_in(account='acme')
+
+    assert 'img-win' in [i['id'] for i in offer(client)['images']]
+
+
+def test_networks_and_groups_are_the_current_projects(client, signed_in, fake, acme):
+    signed_in(account='acme')
+
+    data = offer(client)
+
+    assert [s['id'] for s in data['subnets']] == ['net-1']
+    assert [k['name'] for k in data['keyPairs']] == ['laptop']
+
+
+def test_public_addresses_are_counted_against_what_was_paid(client, signed_in, fake, acme):
+    signed_in(account='acme')
+
+    assert offer(client)['publicIp'] == {'available': True, 'free': 1}
+
+    fake.eips.append({'id': 'eip-2', 'projectId': 'proj-1', 'instanceId': None, 'publicIp': '94.0.0.3'})
+    assert offer(client)['publicIp'] == {'available': False, 'free': 0}
+
+
+def test_a_full_account_is_told_so(client, signed_in, fake, acme, monkeypatch):
+    monkeypatch.setattr(
+        fake, 'domain_quotas',
+        lambda token, did: [row('cores', 5, 5), row('ram_mb', 10240, 10240), row(f'volume_megabytes_{SSD}', 0, 1024)],
+    )
+    monkeypatch.setattr(resources, 'list_domain_quotas', fake.domain_quotas)
+    signed_in(account='acme')
+
+    data = offer(client)
+
+    assert data['sizes'] == []
+    assert 'compute' in data['blocked']
+    assert create(client).status_code == 400
+
+
+def test_the_account_quotas_are_read_for_the_callers_own_account(client, signed_in, fake, acme):
+    signed_in(account='acme')
+
+    offer(client)
+
+    assert fake.domain_reads == [('svc-token', 'dom-acme')]
+
+
+def test_an_account_we_did_not_set_up_is_read_with_its_own_token(client, signed_in, fake, db):
+    signed_in(account='legacy', token='tok-legacy')
+
+    data = offer(client)
+
+    # The member may not read the account document: no ceiling we know of, so
+    # the cloud decides, and every offered size is shown.
+    assert fake.domain_reads == [('tok-legacy', 'dom-old')]
+    assert data['capacity']['known'] is False
+    assert 'z2.xlarge' in [s['name'] for s in data['sizes']]
+    assert data['publicIp'] == {'available': True, 'free': None}
+
+
+def test_a_suspended_account_cannot_make_machines(client, signed_in, fake, acme, monkeypatch):
+    from apps.compute import launch
+
+    original = launch.resolve_account
+
+    def suspended(user):
+        account = original(user)
+        account.suspended = True
+        return account
+
+    monkeypatch.setattr(launch, 'resolve_account', suspended)
+    signed_in(account='acme')
+
+    assert client.get('/api/v1/user/vms/create-options').status_code == 403
+    response = create(client)
+    assert response.status_code == 403
+    assert response.json()['error']['code'] == 'account_suspended'
+    assert fake.created == []
+
+
+# --- making it ---------------------------------------------------------------
+
+
+def test_a_machine_is_made_with_the_users_own_token(client, signed_in, fake, acme):
+    signed_in(account='acme', token='tok-acme')
+
+    response = create(client)
+
+    assert response.status_code == 201, response.content
+    token, args = fake.created[0]
+    assert token == 'tok-acme'
+    assert args == {
+        'name': 'web-1', 'image_id': 'img-ubuntu', 'instance_type': 'z2.large', 'volume_type_id': SSD,
+        'disk_gib': 30, 'subnet_id': 'net-1', 'security_group_ids': ['sg-default'], 'key_pair': 'laptop',
+        'user_data': None,
+    }
+    assert response.json()['meta']['login'] == 'ubuntu'
+    entry = AuditLog.objects.get(action='vm.create')
+    assert (entry.resource_id, entry.outcome) == ('vm-new', AuditLog.SUCCESS)
+
+
+@pytest.mark.parametrize('changes, field', [
+    ({'size': 'z4.large'}, 'size'),           # 8 GB: only 6 left
+    ({'size': 'z2.xlarge'}, 'size'),          # 4 vCPU: only 3 left
+    ({'size': 't2.micro'}, 'size'),           # not offered
+    ({'volumeTypeId': HDD}, 'volumeTypeId'),  # not paid for
+    ({'diskGiB': 81}, 'diskGiB'),             # 80 GiB left
+    ({'imageId': 'img-debian', 'diskGiB': 15}, 'diskGiB'),  # the image needs 20
+    ({'imageId': 'img-win'}, 'imageId'),
+    ({'imageId': 'img-dns'}, 'imageId'),
+    ({'subnetId': 'net-other'}, 'subnetId'),
+    ({'securityGroupIds': ['sg-elsewhere']}, 'securityGroupIds'),
+    ({'name': '1web'}, 'name'),
+    ({'name': 'web_1'}, 'name'),
+    ({'keyPair': 'nobody'}, 'keyPair'),
+    ({'keyPair': None}, 'access'),
+    ({'keyPair': None, 'password': 'short1'}, 'password'),
+    ({'keyPair': None, 'publicKey': 'not a key'}, 'publicKey'),
+])
+def test_what_was_not_offered_is_refused(client, signed_in, fake, acme, changes, field):
+    signed_in(account='acme')
+
+    response = create(client, **changes)
+
+    assert response.status_code == 400, response.content
+    assert response.json()['error']['details']['field'] == field
+    assert fake.created == []
+
+
+def test_a_password_must_be_changed_at_the_first_sign_in(client, signed_in, fake, acme):
+    signed_in(account='acme')
+
+    response = create(client, keyPair=None, password='Str0ng-pass"word')
+
+    assert response.status_code == 201
+    user_data = fake.created[0][1]['user_data']
+    assert user_data.startswith('#cloud-config\n')
+    assert 'password: "Str0ng-pass\\"word"' in user_data
+    assert 'chpasswd: { expire: true }' in user_data
+    # Not written to our own log.
+    assert 'Str0ng' not in str(AuditLog.objects.get(action='vm.create').detail)
+
+
+def test_a_pasted_public_key_is_added_to_the_project_first(client, signed_in, fake, acme):
+    signed_in(account='acme')
+    key = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGq0 me@laptop'
+
+    response = create(client, keyPair=None, publicKey=key)
+
+    assert response.status_code == 201
+    assert 'web-1-key' in [k['name'] for k in fake.keys]
+    assert fake.created[0][1]['key_pair'] == 'web-1-key'
+
+
+def test_chosen_groups_are_kept(client, signed_in, fake, acme):
+    signed_in(account='acme')
+
+    create(client, securityGroupIds=['sg-web', 'sg-default'])
+
+    assert fake.created[0][1]['security_group_ids'] == ['sg-web', 'sg-default']
+
+
+def test_a_refusal_from_the_cloud_is_passed_on_and_audited(client, signed_in, fake, acme):
+    fake.fail_create = ZadaraError('invalid_request', 'Quota exceeded for cores', 400)
+    signed_in(account='acme')
+
+    response = create(client)
+
+    assert response.status_code == 400
+    assert response.json()['error']['message'] == 'Quota exceeded for cores'
+    assert AuditLog.objects.get(action='vm.create').outcome == AuditLog.FAILURE
+
+
+# --- public address ----------------------------------------------------------
+
+
+def test_a_public_address_is_attached_to_the_new_machine(client, signed_in, fake, acme):
+    signed_in(account='acme')
+
+    response = create(client, publicIp=True)
+
+    assert response.status_code == 201
+    assert response.json()['meta']['publicIp'] == '94.0.0.2'
+    assert response.json()['meta']['publicIpStatus'] == 'attached'
+    assert fake.attached == [('eip-new', 'port-1')]
+
+
+def test_an_address_that_could_not_be_attached_is_given_back(client, signed_in, fake, acme):
+    fake.fail_attach = True
+    signed_in(account='acme')
+
+    response = create(client, publicIp=True)
+
+    # The machine is made; the address is not kept.
+    assert response.status_code == 201
+    assert response.json()['meta']['publicIpStatus'] == 'failed'
+    assert fake.released == ['eip-new']
+
+
+def test_no_address_beyond_what_was_paid(client, signed_in, fake, acme):
+    fake.eips.append({'id': 'eip-2', 'projectId': 'proj-1', 'instanceId': None, 'publicIp': '94.0.0.3'})
+    signed_in(account='acme')
+
+    response = create(client, publicIp=True)
+
+    assert response.status_code == 400
+    assert response.json()['error']['code'] == 'limit_reached'
+    assert fake.created == []
+
+
+def test_the_create_routes_are_not_taken_for_machine_ids(client, signed_in, fake, acme, monkeypatch):
+    seen = []
+    monkeypatch.setattr(resources, 'get_vm', lambda token, vm_id: seen.append(vm_id) or {})
+    signed_in(account='acme')
+
+    client.get('/api/v1/user/vms/create-options')
+
+    assert seen == []

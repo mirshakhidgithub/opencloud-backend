@@ -373,6 +373,13 @@ ZADARA_SYSTEM_VM_VCPUS = env.int('ZADARA_SYSTEM_VM_VCPUS', default=1)
 ZADARA_SYSTEM_VM_RAM_MB = env.int('ZADARA_SYSTEM_VM_RAM_MB', default=2048)
 ZADARA_SYSTEM_VM_DISK_GB = env.int('ZADARA_SYSTEM_VM_DISK_GB', default=4)
 
+# A client's own new machines (`compute.launch`): the size families offered
+# (z2/z4/z8 = 2, 4, 8 GB per vCPU), the largest size, and whether Windows
+# images are offered — off until their licences are priced.
+VM_INSTANCE_FAMILIES = env.list('VM_INSTANCE_FAMILIES', default=['z2', 'z4', 'z8'])
+VM_MAX_VCPUS = env.int('VM_MAX_VCPUS', default=32)
+VM_ALLOW_WINDOWS = env.bool('VM_ALLOW_WINDOWS', default=False)
+
 # Fernet key used to encrypt cached Zadara tokens at rest (token vault).
 TOKEN_VAULT_KEY = env('TOKEN_VAULT_KEY', default='')
 
