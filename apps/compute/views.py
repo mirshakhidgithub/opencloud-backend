@@ -131,11 +131,20 @@ class VmCreateView(APIView):
                 _fail(err, 'The cloud did not accept this SSH key')
             record(request, 'keypair.create', resource_type='keypair', resource_name=plan['new_key']['name'])
 
+        access_group = plan['access_group']
+        group_id = None
+        if access_group:
+            group_id = _create_access_group(request, token, access_group)
+            plan['create']['security_group_ids'] = [*plan['create']['security_group_ids'], group_id]
+
         try:
             vm = zadara_launch.create_vm(token, **plan['create'])
         except ZadaraError as err:
             record(request, 'vm.create', resource_type='vm', resource_name=name, outcome=AuditLog.FAILURE,
                    error_code=err.code, detail=summary)
+            if group_id:
+                # Made for this machine alone: no machine, no group.
+                zadara_launch.delete_security_group(token, group_id, quiet=True)
             _fail(err, 'The cloud did not create the machine')
 
         record(request, 'vm.create', resource_type='vm', resource_id=vm['id'], resource_name=name, detail=summary)
@@ -157,6 +166,21 @@ class VmCreateView(APIView):
             },
             status=201,
         )
+
+
+def _create_access_group(request, token: str, group: dict) -> str:
+    ingress = [zadara_launch.tcp_from_anywhere(port, label.upper()) for port, label in zip(group['ports'], group['labels'])]
+    try:
+        group_id = zadara_launch.create_security_group(
+            token, name=group['name'], vpc_id=group['vpc_id'], description=group['description'], ingress=ingress
+        )
+    except ZadaraError as err:
+        record(request, 'sg.create', resource_type='security_group', resource_name=group['name'],
+               outcome=AuditLog.FAILURE, error_code=err.code, detail={'ports': group['ports']})
+        _fail(err, 'The cloud did not create the security group')
+    record(request, 'sg.create', resource_type='security_group', resource_id=group_id, resource_name=group['name'],
+           detail={'ports': group['ports']})
+    return group_id
 
 
 def _attach_public_ip(request, token: str, vm_id: str, name: str, port: str | None):

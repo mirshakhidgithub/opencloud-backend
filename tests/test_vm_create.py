@@ -464,3 +464,106 @@ def test_user_data_goes_to_the_cloud_in_base64(monkeypatch):
     assert base64.b64decode(sent['user-data']).decode() == '#cloud-config\npassword: "x"\n'
     assert sent['pool'] == 'v' and sent['networks'] == [{'net_id': 'n', 'security_group_ids': ['g']}]
     assert vm['portId'] == 'p-1'
+
+
+# --- the machine's own security group ---------------------------------------
+
+
+@pytest.fixture
+def groups(fake, monkeypatch):
+    made = {'created': [], 'deleted': [], 'fail': None}
+
+    def create(token, *, name, vpc_id, description, ingress):
+        if made['fail']:
+            raise made['fail']
+        made['created'].append({'name': name, 'vpc_id': vpc_id, 'ingress': ingress})
+        return 'sg-new'
+
+    monkeypatch.setattr(cloud, 'create_security_group', create)
+    monkeypatch.setattr(cloud, 'delete_security_group', lambda token, gid, quiet=False: made['deleted'].append(gid))
+    return made
+
+
+def test_chosen_ports_get_a_group_of_their_own(client, signed_in, fake, acme, groups):
+    signed_in(account='acme')
+
+    response = create(client, openPorts=['https', 'ssh'])
+
+    assert response.status_code == 201, response.content
+    group = groups['created'][0]
+    assert (group['name'], group['vpc_id']) == ('web-1-access', 'vpc-1')
+    assert [(r['from_port'], r['ip_ranges'][0]['cidr_ip']) for r in group['ingress']] == [(22, '0.0.0.0/0'), (443, '0.0.0.0/0')]
+    # The default group stays as it was, and the machine is in both.
+    assert fake.created[0][1]['security_group_ids'] == ['sg-default', 'sg-new']
+    assert AuditLog.objects.get(action='sg.create').resource_id == 'sg-new'
+
+
+def test_no_ports_no_group(client, signed_in, fake, acme, groups):
+    signed_in(account='acme')
+
+    create(client)
+
+    assert groups['created'] == []
+
+
+def test_the_group_goes_when_the_machine_is_not_made(client, signed_in, fake, acme, groups):
+    fake.fail_create = ZadaraError('invalid_request', 'Quota exceeded', 400)
+    signed_in(account='acme')
+
+    assert create(client, openPorts=['ssh']).status_code == 400
+
+    assert groups['deleted'] == ['sg-new']
+
+
+def test_no_machine_without_its_group(client, signed_in, fake, acme, groups):
+    groups['fail'] = ZadaraError('forbidden', 'no', 403)
+    signed_in(account='acme')
+
+    assert create(client, openPorts=['ssh']).status_code == 403
+    assert fake.created == []
+
+
+@pytest.mark.parametrize('ports', [['telnet'], 'ssh'])
+def test_only_known_ports_are_opened(client, signed_in, fake, acme, groups, ports):
+    signed_in(account='acme')
+
+    response = create(client, openPorts=ports)
+
+    assert response.status_code == 400
+    assert response.json()['error']['details']['field'] == 'openPorts'
+
+
+def test_a_taken_group_name_is_refused(client, signed_in, fake, acme, groups, monkeypatch):
+    taken = [*GROUPS, {'id': 'sg-x', 'name': 'web-1-access', 'vpcId': 'vpc-1', 'ingress': [], 'projectId': 'proj-1'}]
+    monkeypatch.setattr(resources, 'list_security_groups', lambda token: [dict(g) for g in taken])
+    signed_in(account='acme')
+
+    response = create(client, openPorts=['ssh'])
+
+    assert response.status_code == 400
+    assert groups['created'] == []
+
+
+def test_a_group_whose_rules_failed_is_deleted(monkeypatch):
+    calls = []
+
+    class Resp:
+        def __init__(self, ok, body=None, status=200):
+            self.ok, self.status_code, self._body = ok, status, body
+
+        def json(self):
+            return self._body
+
+    def fake_request(method, path, token=None, json=None):
+        calls.append((method, path))
+        if path.endswith('/set_rules'):
+            return Resp(False, {'message': 'bad rule'}, 400)
+        return Resp(True, {'id': 'sg-1'})
+
+    monkeypatch.setattr(cloud, 'request', fake_request)
+    monkeypatch.setattr(cloud, 'invalidate', lambda token: None)
+
+    with pytest.raises(ZadaraError):
+        cloud.create_security_group('t', name='a-access', vpc_id='v', description='d', ingress=[])
+
+    assert calls[-1] == ('DELETE', '/api/v2/vpcs/security-groups/sg-1')

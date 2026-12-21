@@ -12,6 +12,11 @@ Elastic IP dialogs, read from its bundle on 2026-12-21):
   POST /api/v2/vpcs/elastic-ips                       {project_id} → {id, public_ip}
   POST /api/v2/vpcs/elastic-ips/association/{id}      {network_interface_id}
   DELETE /api/v2/vpcs/elastic-ips/{id}
+  POST /api/v2/vpcs/security-groups                   {name, description, vpc_id}
+  POST /api/v2/vpcs/security-groups/{id}/actions/set_rules
+                                                      {permissions: {ip_permissions_ingress,
+                                                                     ip_permissions_egress}}
+  DELETE /api/v2/vpcs/security-groups/{id}
 
 All of them run with the signed-in user's own token: the cloud checks their
 rights and the account's quotas itself, so nothing here can create more than
@@ -25,7 +30,7 @@ from django.core.cache import cache
 
 from .exceptions import ZadaraError
 from .http import request
-from .resources import ELASTIC_IPS_PATH, _cached_get, _items, invalidate, normalize_vm
+from .resources import ELASTIC_IPS_PATH, SECURITY_GROUPS_PATH, _cached_get, _items, invalidate, normalize_vm
 
 logger = logging.getLogger('zadara')
 
@@ -268,4 +273,63 @@ def associate_elastic_ip(token: str, eip_id: str, network_interface_id: str) -> 
 
 def release_elastic_ip(token: str, eip_id: str) -> None:
     _write('DELETE', f'{ELASTIC_IPS_PATH}/{eip_id}', token, what='release the public address')
+    invalidate(token)
+
+
+# ---------------------------------------------------------------------------
+# A machine's own security group
+#
+# Rules are in the VPC API's (EC2) shape, as the console's create dialog sends
+# them; `set_rules` replaces both lists, so egress is written out as well —
+# everything out, as the VPC's default group has it.
+# ---------------------------------------------------------------------------
+
+ALLOW_ALL_EGRESS = {
+    'ip_protocol': -1, 'from_port': 0, 'to_port': 0, 'groups': [],
+    'ip_ranges': [{'cidr_ip': '0.0.0.0/0', 'description': ''}],
+    'ipv6_ranges': [{'cidr_ipv6': '::/0', 'description': ''}],
+}
+
+
+def tcp_from_anywhere(port: int, description: str = '') -> dict:
+    return {
+        'ip_protocol': 'tcp', 'from_port': port, 'to_port': port, 'groups': [],
+        'ip_ranges': [{'cidr_ip': '0.0.0.0/0', 'description': description}],
+        'ipv6_ranges': [],
+    }
+
+
+def create_security_group(token: str, *, name: str, vpc_id: str, description: str, ingress: list[dict]) -> str:
+    """Make a group with exactly these inbound rules (and all outbound).
+    Returns its id. A group whose rules could not be set is deleted again."""
+    data = _write('POST', SECURITY_GROUPS_PATH, token, {'name': name, 'description': description, 'vpc_id': vpc_id},
+                  what='create a security group')
+    group_id = str((data or {}).get('id') or '') if isinstance(data, dict) else ''
+    if not group_id:
+        raise ZadaraError('upstream_error', 'The cloud did not return the new security group.', 502)
+
+    try:
+        _write(
+            'POST',
+            f'{SECURITY_GROUPS_PATH}/{group_id}/actions/set_rules',
+            token,
+            {'permissions': {'ip_permissions_ingress': ingress, 'ip_permissions_egress': [ALLOW_ALL_EGRESS]}},
+            what='set the security group rules',
+        )
+    except ZadaraError:
+        delete_security_group(token, group_id, quiet=True)
+        raise
+    finally:
+        invalidate(token)
+
+    return group_id
+
+
+def delete_security_group(token: str, group_id: str, *, quiet: bool = False) -> None:
+    try:
+        _write('DELETE', f'{SECURITY_GROUPS_PATH}/{group_id}', token, what='delete the security group')
+    except ZadaraError:
+        if not quiet:
+            raise
+        logger.warning('security group %s left behind after a failed create', group_id)
     invalidate(token)

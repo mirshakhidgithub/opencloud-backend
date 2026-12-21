@@ -45,6 +45,12 @@ PUBLIC_KEY_RE = re.compile(r'^(ssh-(rsa|ed25519|dss)|ecdsa-sha2-nistp(256|384|52
 MAX_DISK_GIB = 4096
 PASSWORD_MIN = 10
 
+# Ports a machine's own group can open to the internet (`<name>-access`). The
+# VPC's default group lets in only its own members, so without one a machine
+# with a public address answers nothing from outside.
+OPEN_PORTS = {'ssh': 22, 'http': 80, 'https': 443}
+ACCESS_GROUP_SUFFIX = '-access'
+
 # How long to wait for the new machine's network interface before giving up on
 # attaching its public address in the same request (the client can retry).
 PORT_WAIT_SECONDS = 20
@@ -470,6 +476,23 @@ def validate(data: dict, offer: dict) -> dict:
     if image['os'] == 'linux' and not key_pair and not password:
         raise _bad('Choose how to sign in: an SSH key or a password.', 'access')
 
+    open_ports = data.get('openPorts') or []
+    if not isinstance(open_ports, list) or not all(p in OPEN_PORTS for p in open_ports):
+        raise _bad(f'Ports to open are some of: {", ".join(OPEN_PORTS)}.', 'openPorts')
+    open_ports = [p for p in OPEN_PORTS if p in open_ports]
+    access_group = None
+    if open_ports:
+        group_name = f'{name}{ACCESS_GROUP_SUFFIX}'
+        if any(g['name'] == group_name for g in in_vpc):
+            raise _bad(f'A security group "{group_name}" already exists in this VPC.', 'openPorts')
+        access_group = {
+            'name': group_name,
+            'vpc_id': subnet['vpcId'],
+            'description': f'Inbound {", ".join(p.upper() for p in open_ports)} for {name}',
+            'ports': [OPEN_PORTS[p] for p in open_ports],
+            'labels': open_ports,
+        }
+
     public_ip = bool(data.get('publicIp'))
     if public_ip and not offer['publicIp']['available']:
         raise _bad('The account has no public addresses left.', 'publicIp', code='limit_reached')
@@ -487,6 +510,7 @@ def validate(data: dict, offer: dict) -> dict:
             'user_data': user_data,
         },
         'new_key': new_key,
+        'access_group': access_group,
         'public_ip': public_ip,
         'login': image['login'],
         'summary': {
@@ -497,6 +521,7 @@ def validate(data: dict, offer: dict) -> dict:
             'diskGiB': disk,
             'media': volume_type['media'],
             'publicIp': public_ip,
+            'openPorts': open_ports,
             'access': 'key' if key_pair else 'password' if password else 'console',
         },
     }
