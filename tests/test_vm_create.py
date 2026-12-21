@@ -439,3 +439,28 @@ def test_the_create_routes_are_not_taken_for_machine_ids(client, signed_in, fake
     client.get('/api/v1/user/vms/create-options')
 
     assert seen == []
+
+
+def test_user_data_goes_to_the_cloud_in_base64(monkeypatch):
+    import base64
+
+    sent = {}
+
+    class Resp:
+        ok = True
+        status_code = 201
+
+        def json(self):
+            return {'id': 'vm-1', 'networks': [{'port_id': 'p-1'}]}
+
+    monkeypatch.setattr(cloud, 'request', lambda method, path, token=None, json=None: sent.update(json) or Resp())
+    monkeypatch.setattr(cloud, 'invalidate', lambda token: None)
+
+    vm = cloud.create_vm(
+        'tok', name='a', image_id='i', instance_type='z2.medium', volume_type_id='v', disk_gib=20,
+        subnet_id='n', security_group_ids=['g'], user_data='#cloud-config\npassword: "x"\n',
+    )
+
+    assert base64.b64decode(sent['user-data']).decode() == '#cloud-config\npassword: "x"\n'
+    assert sent['pool'] == 'v' and sent['networks'] == [{'net_id': 'n', 'security_group_ids': ['g']}]
+    assert vm['portId'] == 'p-1'

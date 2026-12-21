@@ -18,6 +18,7 @@ rights and the account's quotas itself, so nothing here can create more than
 the account may hold.
 """
 
+import base64
 import logging
 
 from django.core.cache import cache
@@ -207,7 +208,10 @@ def create_vm(
     if key_pair:
         body['key-pair'] = key_pair
     if user_data:
-        body['user-data'] = user_data
+        # Base64, as the console sends it (its cloud-init field reads the file
+        # in READ_MODE_BASE64): plain text is accepted but never reaches
+        # cloud-init — a password sent that way did not work (2026-12-21).
+        body['user-data'] = encode_user_data(user_data)
 
     data = _write('POST', CREATE_VM_PATH, token, body, what='create this machine')
     invalidate(token)
@@ -217,6 +221,10 @@ def create_vm(
     vm['portId'] = port_id(raw)
 
     return vm
+
+
+def encode_user_data(text: str) -> str:
+    return base64.b64encode(text.encode()).decode('ascii')
 
 
 def port_id(raw: dict) -> str | None:
