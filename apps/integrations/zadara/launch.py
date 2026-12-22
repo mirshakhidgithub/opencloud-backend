@@ -10,6 +10,7 @@ Elastic IP dialogs, read from its bundle on 2026-12-21):
   POST /api/v2/compute/key-pairs                      {name, public_key}
   POST /api/v2/compute/vms                            see `create_vm`
   DELETE /api/v2/compute/vms/{id}
+  PATCH  /api/v2/compute/vms/{id}                     {disable_delete} (delete protection)
   POST /api/v2/vpcs/elastic-ips                       {project_id} → {id, public_ip}
   POST /api/v2/vpcs/elastic-ips/association/{id}      {network_interface_id}
   DELETE /api/v2/vpcs/elastic-ips/association/{id}   detach
@@ -194,6 +195,7 @@ def create_vm(
     security_group_ids: list[str],
     key_pair: str | None = None,
     user_data: str | None = None,
+    protect: bool = False,
 ) -> dict:
     """Create and power up one machine. Returns it as `normalize_vm` gives it,
     plus `portId`, the network interface a public address attaches to (it may
@@ -207,7 +209,7 @@ def create_vm(
         'networks': [{'net_id': subnet_id, 'security_group_ids': security_group_ids}],
         'powerup': True,
         'restart-on-failure': False,
-        'disable_delete': False,
+        'disable_delete': bool(protect),
         'metadata': {},
         'tags': [],
         'volumes_to_attach': [],
@@ -275,6 +277,14 @@ def associate_elastic_ip(token: str, eip_id: str, network_interface_id: str) -> 
 
 def detach_elastic_ip(token: str, eip_id: str) -> None:
     _write('DELETE', f'{ELASTIC_IPS_PATH}/association/{eip_id}', token, what='detach the public address')
+    invalidate(token)
+
+
+def set_delete_protection(token: str, vm_id: str, on: bool) -> None:
+    """Turn a machine's delete protection on or off, as the console's edit
+    dialog does: a PATCH with only the changed field."""
+    _write('PATCH', f'{CREATE_VM_PATH}/{vm_id}', token, {'disable_delete': bool(on)},
+           what='change the delete protection')
     invalidate(token)
 
 

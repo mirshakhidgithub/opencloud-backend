@@ -151,6 +151,7 @@ def normalize_vm(raw: dict) -> dict:
         'privateIps': [n.get('address') for n in networks if n.get('address')],
         'tags': [str(t) for t in raw.get('tags', [])] if isinstance(raw.get('tags'), list) else [],
         'projectId': str(raw['project_id']) if raw.get('project_id') else None,
+        'deleteProtection': bool(raw.get('disable_delete')),
     }
 
 

@@ -515,6 +515,7 @@ def validate(data: dict, offer: dict) -> dict:
             'security_group_ids': group_ids,
             'key_pair': key_pair or None,
             'user_data': user_data,
+            'protect': bool(data.get('deleteProtection')),
         },
         'new_key': new_key,
         'access_group': access_group,
@@ -529,6 +530,7 @@ def validate(data: dict, offer: dict) -> dict:
             'media': volume_type['media'],
             'publicIp': public_ip,
             'openPorts': open_ports,
+            'deleteProtection': bool(data.get('deleteProtection')),
             'access': 'key' if key_pair else 'password' if password else 'console',
         },
     }
@@ -611,15 +613,21 @@ def _stop_first(token: str, vm_id: str, raw: dict, timeout: float) -> None:
     raise ZadaraError('conflict', 'The machine did not stop in time; try deleting it again in a minute.', 409)
 
 
-def remove_vm(token: str, vm_id: str, *, timeout: float = DELETE_WAIT_SECONDS,
+def remove_vm(token: str, vm_id: str, *, unprotect: bool = False, timeout: float = DELETE_WAIT_SECONDS,
               stop_timeout: float = STOP_WAIT_SECONDS) -> dict:
     """Stop and delete a machine, then give back its public addresses (so the account may
     take them again) and delete the `<name>-access` group made with it.
 
     The machine's own delete is the only step that can fail the request: what
     cannot be tidied up after it is reported in `leftovers`, never raised.
+
+    A protected machine is deleted only when `unprotect` says the client took
+    the protection off in the confirmation; it is then switched off first.
     """
     raw = cloud.get_raw_vm(token, vm_id)
+    protected = bool(raw.get('disable_delete'))
+    if protected and not unprotect:
+        raise ZadaraError('protected', 'This machine is protected from deletion; take the protection off first.', 409)
     name = str(raw.get('name') or '')
     eips = [e for e in zadara_resources.list_elastic_ips(token) if e['instanceId'] == vm_id and e['id']]
     vm_groups = _group_ids(raw)
@@ -630,10 +638,21 @@ def remove_vm(token: str, vm_id: str, *, timeout: float = DELETE_WAIT_SECONDS,
         if access_name and g['name'] == access_name and (not vm_groups or g['id'] in vm_groups)
     ]
 
-    _stop_first(token, vm_id, raw, stop_timeout)
-    cloud.delete_vm(token, vm_id)
+    if protected:
+        cloud.set_delete_protection(token, vm_id, False)
+    try:
+        _stop_first(token, vm_id, raw, stop_timeout)
+        cloud.delete_vm(token, vm_id)
+    except ZadaraError:
+        if protected:
+            # Not deleted after all: it stays protected, as it was.
+            try:
+                cloud.set_delete_protection(token, vm_id, True)
+            except ZadaraError:
+                pass
+        raise
 
-    result = {'name': name, 'releasedIps': [], 'deletedGroups': [], 'leftovers': []}
+    result = {'name': name, 'unprotected': protected, 'releasedIps': [], 'deletedGroups': [], 'leftovers': []}
     gone = _wait_gone(token, vm_id, timeout)
 
     for eip in eips:

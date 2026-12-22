@@ -22,6 +22,7 @@ _STATUS_BY_CODE = {
     'console_unavailable': 502,
     'not_found': 404,
     'conflict': 409,
+    'protected': 409,
     'invalid_request': 400,
     'invalid_credentials': 401,
 }
@@ -261,14 +262,14 @@ class VmDetailView(APIView):
         name = (request.data.get('name') or '').strip()
 
         try:
-            result = launch.remove_vm(token, vm_id)
+            result = launch.remove_vm(token, vm_id, unprotect=bool(request.data.get('removeProtection')))
         except ZadaraError as err:
             record(request, 'vm.delete', resource_type='vm', resource_id=vm_id, resource_name=name,
                    outcome=AuditLog.FAILURE, error_code=err.code)
             _fail(err, 'The cloud did not delete the machine')
 
         record(request, 'vm.delete', resource_type='vm', resource_id=vm_id, resource_name=result['name'] or name,
-               detail={k: result[k] for k in ('releasedIps', 'deletedGroups', 'leftovers', 'gone')})
+               detail={k: result[k] for k in ('unprotected', 'releasedIps', 'deletedGroups', 'leftovers', 'gone')})
 
         return Response({'data': {'id': vm_id, **result}})
 

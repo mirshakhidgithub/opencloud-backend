@@ -315,7 +315,7 @@ def test_a_machine_is_made_with_the_users_own_token(client, signed_in, fake, acm
     assert args == {
         'name': 'web-1', 'image_id': 'img-ubuntu', 'instance_type': 'z2.large', 'volume_type_id': SSD,
         'disk_gib': 30, 'subnet_id': 'net-1', 'security_group_ids': ['sg-default'], 'key_pair': 'laptop',
-        'user_data': None,
+        'user_data': None, 'protect': False,
     }
     assert response.json()['meta']['login'] == 'ubuntu'
     entry = AuditLog.objects.get(action='vm.create')
@@ -458,12 +458,13 @@ def test_user_data_goes_to_the_cloud_in_base64(monkeypatch):
 
     vm = cloud.create_vm(
         'tok', name='a', image_id='i', instance_type='z2.medium', volume_type_id='v', disk_gib=20,
-        subnet_id='n', security_group_ids=['g'], user_data='#cloud-config\npassword: "x"\n',
+        subnet_id='n', security_group_ids=['g'], user_data='#cloud-config\npassword: "x"\n', protect=True,
     )
 
     assert base64.b64decode(sent['user-data']).decode() == '#cloud-config\npassword: "x"\n'
     assert sent['pool'] == 'v' and sent['networks'] == [{'net_id': 'n', 'security_group_ids': ['g']}]
     assert vm['portId'] == 'p-1'
+    assert sent['disable_delete'] is True
 
 
 # --- the machine's own security group ---------------------------------------
@@ -577,7 +578,7 @@ def doomed(fake, monkeypatch):
     """vm-old (94.0.0.1, in default and its own web-old-access group) and what
     the cloud did when it was deleted."""
     state = {'vms': {'vm-old'}, 'deleted': [], 'groups_deleted': [], 'detached': [],
-             'fail_delete': None, 'fail_group': None, 'stopped': set(), 'actions': []}
+             'fail_delete': None, 'fail_group': None, 'stopped': set(), 'actions': [], 'protected': False, 'protection': []}
     groups = [*GROUPS, {'id': 'sg-old', 'name': 'web-old-access', 'vpcId': 'vpc-1', 'ingress': [], 'projectId': 'proj-1'},
               {'id': 'sg-other', 'name': 'web-old-access', 'vpcId': 'vpc-2', 'ingress': [], 'projectId': 'proj-1'}]
 
@@ -585,7 +586,7 @@ def doomed(fake, monkeypatch):
         if vm_id not in state['vms']:
             raise ZadaraError('not_found', 'gone', 404)
         status = 'shutoff' if vm_id in state['stopped'] else 'active'
-        return {'id': vm_id, 'name': 'web-old', 'status': status,
+        return {'id': vm_id, 'name': 'web-old', 'status': status, 'disable_delete': state['protected'],
                 'security_groups': [{'id': 'sg-default'}, {'id': 'sg-old'}]}
 
     def vm_action(token, vm_id, action, force=False):
@@ -610,6 +611,12 @@ def doomed(fake, monkeypatch):
     monkeypatch.setattr(cloud, 'get_raw_vm', raw)
     monkeypatch.setattr(cloud, 'delete_vm', delete_vm)
     monkeypatch.setattr(resources, 'vm_action', vm_action)
+
+    def protect(token, vm_id, on):
+        state['protection'].append(on)
+        state['protected'] = on
+
+    monkeypatch.setattr(cloud, 'set_delete_protection', protect)
     monkeypatch.setattr('apps.compute.launch.DELETE_POLL_SECONDS', 0)
     monkeypatch.setattr(cloud, 'detach_elastic_ip', lambda token, eid: state['detached'].append(eid))
     monkeypatch.setattr(cloud, 'delete_security_group', delete_group)
@@ -688,3 +695,49 @@ def test_a_machine_that_will_not_stop_is_not_deleted(fake, doomed, monkeypatch):
 
     assert err.value.code == 'conflict'
     assert doomed['deleted'] == [] and fake.released == []
+
+
+def test_a_protected_machine_is_kept_unless_the_protection_is_taken_off(client, signed_in, fake, acme, doomed):
+    doomed['protected'] = True
+    signed_in(account='acme')
+
+    response = client.delete('/api/v1/user/vms/vm-old', {}, content_type='application/json')
+
+    assert response.status_code == 409
+    assert response.json()['error']['code'] == 'protected'
+    assert doomed['deleted'] == [] and doomed['actions'] == [] and doomed['protection'] == []
+
+
+def test_taking_the_protection_off_in_the_confirmation_deletes_it(client, signed_in, fake, acme, doomed):
+    doomed['protected'] = True
+    signed_in(account='acme')
+
+    response = client.delete('/api/v1/user/vms/vm-old', {'removeProtection': True}, content_type='application/json')
+
+    assert response.status_code == 200, response.content
+    assert doomed['protection'] == [False]
+    assert doomed['deleted'] == ['vm-old']
+    assert AuditLog.objects.get(action='vm.delete').detail['unprotected'] is True
+
+
+def test_a_machine_not_deleted_after_all_stays_protected(fake, doomed, monkeypatch):
+    from apps.compute import launch
+
+    doomed['protected'] = True
+    monkeypatch.setattr(resources, 'vm_action', lambda *a, **k: None)  # never stops
+
+    with pytest.raises(ZadaraError):
+        launch.remove_vm('t', 'vm-old', unprotect=True, stop_timeout=0)
+
+    assert doomed['protection'] == [False, True]
+
+
+def test_a_machine_can_be_made_protected_from_deletion(client, signed_in, fake, acme):
+    signed_in(account='acme')
+
+    response = create(client, deleteProtection=True)
+
+    assert response.status_code == 201, response.content
+    assert fake.created[0][1]['protect'] is True
+    assert create(client, name='web-2').status_code == 201
+    assert fake.created[1][1]['protect'] is False
