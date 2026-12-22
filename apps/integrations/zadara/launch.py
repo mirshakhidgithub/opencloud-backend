@@ -192,7 +192,25 @@ def import_key_pair(token: str, name: str, public_key: str) -> dict:
     data = _write('POST', KEY_PAIRS_PATH, token, {'name': name, 'public_key': public_key}, what='add this key')
     invalidate(token)
     data = data if isinstance(data, dict) else {}
-    return {'name': str(data.get('name') or name), 'fingerprint': data.get('fingerprint') or ''}
+    return {
+        'name': str(data.get('name') or name),
+        'id': str(data.get('id') or ''),
+        'fingerprint': data.get('fingerprint') or '',
+    }
+
+
+def delete_key_pair(token: str, key_id: str, name: str) -> None:
+    """Delete a key pair: by its id when the cloud gave one, else by name."""
+    last = None
+    for ident in dict.fromkeys(i for i in (key_id, name) if i):
+        try:
+            _write('DELETE', f'{KEY_PAIRS_PATH}/{ident}', token, what='delete this key')
+            invalidate(token)
+            return
+        except ZadaraError as err:
+            last = err
+    if last:
+        raise last
 
 
 # ---------------------------------------------------------------------------

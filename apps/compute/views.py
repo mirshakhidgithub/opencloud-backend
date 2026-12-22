@@ -1,5 +1,6 @@
 """Compute endpoints (spec §3.3): user VM listing, detail and actions."""
 
+from cryptography.fernet import InvalidToken
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -14,6 +15,7 @@ from apps.integrations.zadara import resources as zadara_resources
 from apps.integrations.zadara.exceptions import ZadaraError
 
 from . import launch
+from .models import MachineKey
 
 # Zadara error code → the status we answer with.
 _STATUS_BY_CODE = {
@@ -123,9 +125,11 @@ class VmCreateView(APIView):
         name = plan['create']['name']
         summary = plan['summary']
 
+        key_id = ''
         if plan['new_key']:
             try:
-                zadara_launch.import_key_pair(token, plan['new_key']['name'], plan['new_key']['publicKey'])
+                added = zadara_launch.import_key_pair(token, plan['new_key']['name'], plan['new_key']['publicKey'])
+                key_id = added.get('id', '')
             except ZadaraError as err:
                 record(request, 'keypair.create', resource_type='keypair', resource_name=plan['new_key']['name'],
                        outcome=AuditLog.FAILURE, error_code=err.code)
@@ -149,6 +153,19 @@ class VmCreateView(APIView):
             _fail(err, 'The cloud did not create the machine')
 
         record(request, 'vm.create', resource_type='vm', resource_id=vm['id'], resource_name=name, detail=summary)
+
+        made = plan['made_key']
+        if made:
+            # The key goes with this machine; a Windows one is kept to show
+            # the password again.
+            MachineKey.objects.update_or_create(
+                vm_id=vm['id'],
+                defaults={
+                    'key_name': made['name'],
+                    'key_id': key_id,
+                    'private_key': launch.seal(made['privateKey']) if made['privateKey'] else '',
+                },
+            )
 
         public_ip = None
         public_ip_status = 'none'
@@ -271,6 +288,46 @@ class VmPasswordDataView(APIView):
         return Response({'data': {'passwordData': data}})
 
 
+class VmPasswordView(APIView):
+    """POST /api/v1/user/vms/{id}/password — a Windows machine's administrator
+    password, decrypted with the key the cabinet made for it and kept. Only
+    for whoever the cloud lets read the machine; the password is not stored
+    and never written to the audit log."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, vm_id: str):
+        token = _token(request)
+        _refuse_system_vm(token, vm_id)
+        name = (request.data.get('name') or '').strip()
+
+        made = MachineKey.objects.filter(vm_id=vm_id).exclude(private_key='').first()
+        if made is None:
+            raise AppError(message='No key is kept for this machine: use the key file.', code='no_saved_key',
+                           status_code=404)
+
+        try:
+            data = zadara_launch.get_password_data(token, vm_id)
+        except ZadaraError as err:
+            record(request, 'vm.password', resource_type='vm', resource_id=vm_id, resource_name=name,
+                   outcome=AuditLog.FAILURE, error_code=err.code)
+            _fail(err, 'The cloud did not give the password')
+
+        password = None
+        if data:
+            try:
+                password = launch.decrypt_windows_password(made.private_key, data)
+            except (ValueError, TypeError, InvalidToken):
+                record(request, 'vm.password', resource_type='vm', resource_id=vm_id, resource_name=name,
+                       outcome=AuditLog.FAILURE, error_code='wrong_key')
+                raise AppError(message='The kept key does not open this password.', code='wrong_key',
+                               status_code=409)
+
+        record(request, 'vm.password', resource_type='vm', resource_id=vm_id, resource_name=name,
+               detail={'ready': bool(password)})
+        return Response({'data': {'password': password}})
+
+
 class VmDetailView(APIView):
     """GET /api/v1/user/vms/{id} — one machine, with the details a card needs;
     DELETE removes it."""
@@ -289,6 +346,7 @@ class VmDetailView(APIView):
             raise _hidden()
 
         vm['os'] = _image_os(token, vm.get('imageId'))
+        vm['passwordKept'] = MachineKey.objects.filter(vm_id=vm_id).exclude(private_key='').exists()
         return Response({'data': vm})
 
     def delete(self, request, vm_id: str):
@@ -304,8 +362,10 @@ class VmDetailView(APIView):
                    outcome=AuditLog.FAILURE, error_code=err.code)
             _fail(err, 'The cloud did not delete the machine')
 
+        launch.remove_machine_key(token, vm_id, result)
         record(request, 'vm.delete', resource_type='vm', resource_id=vm_id, resource_name=result['name'] or name,
-               detail={k: result[k] for k in ('unprotected', 'releasedIps', 'deletedGroups', 'leftovers', 'gone')})
+               detail={k: result[k] for k in ('unprotected', 'releasedIps', 'deletedGroups', 'deletedKeys', 'leftovers',
+                                               'gone')})
 
         return Response({'data': {'id': vm_id, **result}})
 

@@ -22,12 +22,16 @@ Defaults chosen here (settings can change them):
   first sign-in, so the copy left in the machine's user-data stops working.
 """
 
+import base64
 import re
 import time
 from dataclasses import dataclass, field
 
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from django.conf import settings
 
+from apps.authentication import vault
 from apps.billing.models import Resource
 from apps.common.concurrency import gather
 from apps.common.exceptions import AppError
@@ -413,6 +417,38 @@ def _key_body(public_key) -> str | None:
     return ' '.join(parts[:2]) if len(parts) >= 2 else None
 
 
+def _private_key_for(pem, public_key: str) -> str | None:
+    """The private half of a key made in the client's browser, kept so a
+    Windows password can be shown again. Refused unless it is the RSA key the
+    public one belongs to."""
+    if pem in (None, ''):
+        return None
+    if not isinstance(pem, str) or len(pem) > 16384:
+        raise _bad('The private key is not a PEM text.', 'privateKey')
+    try:
+        key = serialization.load_pem_private_key(pem.encode(), password=None)
+    except (ValueError, TypeError):
+        raise _bad('The private key is not an unencrypted RSA key in PEM.', 'privateKey')
+    if not isinstance(key, rsa.RSAPrivateKey):
+        raise _bad('The private key is not an RSA key.', 'privateKey')
+    derived = key.public_key().public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH)
+    if _key_body(derived.decode()) != _key_body(public_key):
+        raise _bad('The private key does not belong to this public key.', 'privateKey')
+    return pem
+
+
+def seal(text: str) -> str:
+    return vault.fernet().encrypt(text.encode()).decode()
+
+
+def decrypt_windows_password(sealed_key: str, password_data: str) -> str:
+    """The administrator password from the cloud's `passwordData` (RSA,
+    PKCS#1 v1.5), with a key kept by `MachineKey`."""
+    pem = vault.fernet().decrypt(sealed_key.encode())
+    key = serialization.load_pem_private_key(pem, password=None)
+    return key.decrypt(base64.b64decode(''.join(password_data.split())), padding.PKCS1v15()).decode()
+
+
 def _free_key_name(base: str, taken: set[str]) -> str:
     """`web-1-key`, or `web-1-key-2`… when a machine of that name had one."""
     if base not in taken:
@@ -480,6 +516,7 @@ def validate(data: dict, offer: dict) -> dict:
     public_key = _text(data, 'publicKey')
     password = data.get('password') if isinstance(data.get('password'), str) else ''
     new_key = None
+    made_key = None
 
     windows = image['os'] == 'windows'
     if key_pair:
@@ -505,6 +542,7 @@ def validate(data: dict, offer: dict) -> dict:
         # as it is, not added again.
         new_key = None if same is not None else {'name': key_name, 'publicKey': public_key}
         key_pair = key_name
+        made_key = {'name': key_name, 'privateKey': _private_key_for(data.get('privateKey'), public_key)}
 
     user_data = None
     if password and windows:
@@ -557,6 +595,7 @@ def validate(data: dict, offer: dict) -> dict:
             'protect': bool(data.get('deleteProtection')),
         },
         'new_key': new_key,
+        'made_key': made_key,
         'access_group': access_group,
         'public_ip': public_ip,
         'login': image['login'],
@@ -718,3 +757,27 @@ def remove_vm(token: str, vm_id: str, *, unprotect: bool = False, timeout: float
 
     result['gone'] = gone
     return result
+
+
+def remove_machine_key(token: str, vm_id: str, result: dict) -> None:
+    """The key the cabinet made for this machine goes with it — unless another
+    machine still signs in with it, then only the record of it here goes."""
+    from .models import MachineKey
+
+    result.setdefault('deletedKeys', [])
+    made = MachineKey.objects.filter(vm_id=vm_id).first()
+    if made is None:
+        return
+    try:
+        others = [v for v in zadara_resources.list_vms(token) if v.get('id') != vm_id]
+    except ZadaraError:
+        result['leftovers'].append({'type': 'key_pair', 'id': made.key_id, 'name': made.key_name})
+        return
+    if not any(v.get('keyPair') == made.key_name for v in others):
+        try:
+            cloud.delete_key_pair(token, made.key_id, made.key_name)
+            result['deletedKeys'].append(made.key_name)
+        except ZadaraError:
+            result['leftovers'].append({'type': 'key_pair', 'id': made.key_id, 'name': made.key_name})
+            return
+    made.delete()

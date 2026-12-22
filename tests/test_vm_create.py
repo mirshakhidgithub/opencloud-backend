@@ -874,3 +874,96 @@ def test_a_different_key_under_a_taken_name_is_refused(client, signed_in, fake, 
 
     assert response.status_code == 400
     assert response.json()['error']['details']['field'] == 'keyName'
+
+
+# --- a Windows key kept, its password shown again, the key gone with the machine ---
+
+def _rsa_pair():
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL,
+                            serialization.NoEncryption()).decode()
+    public = key.public_key().public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH)
+    return key, pem, f'{public.decode()} win-1-key'
+
+
+def test_a_windows_key_made_in_the_browser_is_kept_sealed(client, signed_in, fake, acme):
+    from apps.compute.models import MachineKey
+
+    _, pem, public = _rsa_pair()
+    signed_in(account='acme')
+
+    response = create(client, **{**WIN, 'keyPair': None, 'publicKey': public, 'privateKey': pem, 'keyName': 'win-1-key'})
+
+    assert response.status_code == 201, response.content
+    kept = MachineKey.objects.get(vm_id='vm-new')
+    assert kept.key_name == 'win-1-key'
+    assert kept.private_key and 'PRIVATE KEY' not in kept.private_key
+
+
+def test_a_private_key_of_another_pair_is_refused(client, signed_in, fake, acme):
+    _, pem, _ = _rsa_pair()
+    _, _, public = _rsa_pair()
+    signed_in(account='acme')
+
+    response = create(client, **{**WIN, 'keyPair': None, 'publicKey': public, 'privateKey': pem})
+
+    assert response.status_code == 400
+    assert response.json()['error']['details']['field'] == 'privateKey'
+    assert fake.created == []
+
+
+def test_the_kept_key_shows_the_windows_password(client, signed_in, fake, acme, monkeypatch):
+    import base64
+
+    from cryptography.hazmat.primitives.asymmetric import padding
+
+    from apps.compute import launch as compute_launch
+    from apps.compute.models import MachineKey
+
+    key, pem, _ = _rsa_pair()
+    data = base64.b64encode(key.public_key().encrypt(b'Pa55-word!', padding.PKCS1v15())).decode()
+    MachineKey.objects.create(vm_id='vm-win', key_name='win-1-key', private_key=compute_launch.seal(pem))
+    monkeypatch.setattr(resources, 'get_vm', lambda token, vm_id: {'id': vm_id, 'name': 'win-1', 'tags': []})
+    monkeypatch.setattr(cloud, 'get_password_data', lambda token, vm_id: data)
+    signed_in(account='acme')
+
+    response = client.post('/api/v1/user/vms/vm-win/password', {'name': 'win-1'}, content_type='application/json')
+
+    assert response.status_code == 200, response.content
+    assert response.json()['data'] == {'password': 'Pa55-word!'}
+    entry = AuditLog.objects.get(action='vm.password')
+    assert entry.detail == {'ready': True} and 'Pa55' not in str(entry.__dict__)
+
+
+def test_no_kept_key_sends_the_client_to_the_key_file(client, signed_in, fake, acme, monkeypatch):
+    monkeypatch.setattr(resources, 'get_vm', lambda token, vm_id: {'id': vm_id, 'name': 'win-1', 'tags': []})
+    signed_in(account='acme')
+
+    response = client.post('/api/v1/user/vms/vm-win/password', {'name': 'win-1'}, content_type='application/json')
+
+    assert response.status_code == 404
+    assert response.json()['error']['code'] == 'no_saved_key'
+
+
+@pytest.mark.parametrize('others, deleted', [
+    ([], ['web-old-key']),
+    ([{'id': 'vm-2', 'keyPair': 'web-old-key'}], []),      # another machine still signs in with it
+])
+def test_the_machines_own_key_goes_with_it(client, signed_in, fake, acme, doomed, monkeypatch, others, deleted):
+    from apps.compute.models import MachineKey
+
+    MachineKey.objects.create(vm_id='vm-old', key_name='web-old-key', key_id='kp-1')
+    gone = []
+    monkeypatch.setattr(resources, 'list_vms', lambda token: [{'id': 'vm-old', 'keyPair': 'web-old-key'}, *others])
+    monkeypatch.setattr(cloud, 'delete_key_pair', lambda token, key_id, name: gone.append((key_id, name)))
+    signed_in(account='acme')
+
+    response = client.delete('/api/v1/user/vms/vm-old')
+
+    assert response.status_code == 200, response.content
+    assert response.json()['data']['deletedKeys'] == deleted
+    assert gone == ([('kp-1', 'web-old-key')] if deleted else [])
+    assert not MachineKey.objects.filter(vm_id='vm-old').exists()
