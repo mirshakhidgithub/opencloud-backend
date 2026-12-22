@@ -771,9 +771,8 @@ def test_windows_signs_in_with_an_rsa_key(client, signed_in, fake, acme):
 
 @pytest.mark.parametrize('changes, field', [
     ({'size': 'z2.medium'}, 'size'),                                    # 1 vCPU, 2 GB
-    ({'keyPair': None, 'password': 'secret12345'}, 'password'),         # two kinds of characters
-    ({'keyPair': None, 'password': 'Administrator1!'}, 'password'),     # the user's name
-    ({'keyPair': None, 'password': 'Sécret12345!'}, 'password'),        # not plain ASCII
+    ({'keyPair': None, 'password': 'Q7x!Secret-123'}, 'access'),        # no first-boot script on these images
+    ({'password': 'Q7x!Secret-123'}, 'access'),                         # not even beside a key
     ({'keyPair': None}, 'access'),
     ({'keyPair': None, 'publicKey': 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI me'}, 'publicKey'),
 ])
@@ -844,19 +843,3 @@ def test_a_key_pair_says_whether_it_is_rsa():
     assert cloud._is_rsa({'public_key': RSA_KEY}) is True
     assert cloud._is_rsa({'public_key': 'ssh-ed25519 AAAA me'}) is False
     assert cloud._is_rsa({}) is None
-
-
-def test_windows_gets_its_password_from_a_first_boot_script(client, signed_in, fake, acme):
-    signed_in(account='acme')
-
-    response = create(client, **{**WIN, 'keyPair': None, 'password': "Q7x!it's-mine"}, openPorts=[])
-
-    assert response.status_code == 201, response.content
-    args = fake.created[0][1]
-    assert args['key_pair'] is None
-    script = args['user_data']
-    assert script.startswith('#ps1_sysnative\r\n')
-    # Single quotes doubled inside the PowerShell string.
-    assert "ConvertTo-SecureString 'Q7x!it''s-mine' -AsPlainText -Force" in script
-    assert "Set-LocalUser -Name 'Administrator'" in script and "Enable-LocalUser -Name 'Administrator'" in script
-    assert response.json()['meta']['login'] == 'Administrator'

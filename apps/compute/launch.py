@@ -396,39 +396,6 @@ def _password_user_data(password: str) -> str:
     )
 
 
-def _windows_user_data(password: str) -> str:
-    """A first-boot script for cloudbase-init: it sets the administrator's
-    password (after the random one cloudbase-init sets itself) and makes sure
-    the account and RDP are on. `Set-LocalUser` rather than `net user`, which
-    stops to ask about passwords over 14 characters."""
-    quoted = password.replace("'", "''")
-    return '\r\n'.join(
-        [
-            '#ps1_sysnative',
-            f"$password = ConvertTo-SecureString '{quoted}' -AsPlainText -Force",
-            f"Set-LocalUser -Name '{WINDOWS_LOGIN}' -Password $password -PasswordNeverExpires $true",
-            f"Enable-LocalUser -Name '{WINDOWS_LOGIN}'",
-            "Set-ItemProperty -Path 'HKLM:\\System\\CurrentControlSet\\Control\\Terminal Server' "
-            "-Name fDenyTSConnections -Value 0",
-            "Enable-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue",
-            '',
-        ]
-    )
-
-
-def _check_windows_password(password: str) -> None:
-    # Windows' own rule: three of upper, lower, digits and symbols, and not the
-    # account's name.
-    kinds = sum(bool(re.search(p, password)) for p in (r'[A-Z]', r'[a-z]', r'\d', r'[^A-Za-z0-9]'))
-    if kinds < 3:
-        raise _bad('Windows wants three of: capital letters, small letters, digits, symbols.', 'password')
-    if not password.isascii():
-        # PowerShell reads curly quotes as quotes: keep to plain characters.
-        raise _bad('Windows passwords here are Latin letters, digits and symbols only.', 'password')
-    if WINDOWS_LOGIN.lower() in password.lower():
-        raise _bad('The password must not contain the user name.', 'password')
-
-
 def _check_password(password: str) -> None:
     if len(password) < PASSWORD_MIN:
         raise _bad(f'The password needs at least {PASSWORD_MIN} characters.', 'password')
@@ -523,18 +490,20 @@ def validate(data: dict, offer: dict) -> dict:
         key_pair = key_name
 
     user_data = None
+    if password and windows:
+        # Windows images here do not run a first-boot script (tried
+        # 2026-12-22: the password never took), but they do set a random
+        # administrator password and hand it over encrypted with the key.
+        raise _bad('Windows signs in with an RSA key: the cloud encrypts its administrator password with it.',
+                   'access')
     if password:
         _check_password(password)
-        if windows:
-            _check_windows_password(password)
-            user_data = _windows_user_data(password)
-        else:
-            user_data = _password_user_data(password)
+        user_data = _password_user_data(password)
 
     if image['os'] == 'linux' and not key_pair and not password:
         raise _bad('Choose how to sign in: an SSH key or a password.', 'access')
-    if windows and not key_pair and not password:
-        raise _bad('Choose how to sign in: a password or an RSA key.', 'access')
+    if windows and not key_pair:
+        raise _bad('Choose an RSA key: the cloud encrypts the Windows administrator password with it.', 'access')
 
     open_ports = data.get('openPorts') or []
     if not isinstance(open_ports, list) or not all(p in OPEN_PORTS for p in open_ports):
