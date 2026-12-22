@@ -55,7 +55,11 @@ ACCESS_GROUP_SUFFIX = '-access'
 # attaching its public address in the same request (the client can retry).
 PORT_WAIT_SECONDS = 20
 # How long a delete waits for the machine to be gone before tidying up after it.
-DELETE_WAIT_SECONDS = 60
+DELETE_WAIT_SECONDS = 40
+# The cloud deletes only a stopped machine: how long to wait for it to stop.
+# Stop + delete waits stay under nginx's 120 s for the cabinet API.
+STOP_WAIT_SECONDS = 50
+STOPPED = ('shutoff', 'stopped')
 DELETE_POLL_SECONDS = 3
 PORT_POLL_SECONDS = 2
 
@@ -589,8 +593,27 @@ def _wait_gone(token: str, vm_id: str, timeout: float) -> bool:
         time.sleep(DELETE_POLL_SECONDS)
 
 
-def remove_vm(token: str, vm_id: str, *, timeout: float = DELETE_WAIT_SECONDS) -> dict:
-    """Delete a machine, then give back its public addresses (so the account may
+def _stop_first(token: str, vm_id: str, raw: dict, timeout: float) -> None:
+    """The cloud refuses to delete a running machine ("Instance must be stopped
+    before removal"): power it off — it is going anyway — and wait for it."""
+    if str(raw.get('status') or '').lower() in STOPPED:
+        return
+    zadara_resources.vm_action(token, vm_id, 'stop', force=True)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        time.sleep(DELETE_POLL_SECONDS)
+        try:
+            if str(cloud.get_raw_vm(token, vm_id).get('status') or '').lower() in STOPPED:
+                return
+        except ZadaraError as err:
+            if err.code == 'not_found':
+                return
+    raise ZadaraError('conflict', 'The machine did not stop in time; try deleting it again in a minute.', 409)
+
+
+def remove_vm(token: str, vm_id: str, *, timeout: float = DELETE_WAIT_SECONDS,
+              stop_timeout: float = STOP_WAIT_SECONDS) -> dict:
+    """Stop and delete a machine, then give back its public addresses (so the account may
     take them again) and delete the `<name>-access` group made with it.
 
     The machine's own delete is the only step that can fail the request: what
@@ -607,6 +630,7 @@ def remove_vm(token: str, vm_id: str, *, timeout: float = DELETE_WAIT_SECONDS) -
         if access_name and g['name'] == access_name and (not vm_groups or g['id'] in vm_groups)
     ]
 
+    _stop_first(token, vm_id, raw, stop_timeout)
     cloud.delete_vm(token, vm_id)
 
     result = {'name': name, 'releasedIps': [], 'deletedGroups': [], 'leftovers': []}

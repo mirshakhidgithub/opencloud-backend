@@ -577,16 +577,24 @@ def doomed(fake, monkeypatch):
     """vm-old (94.0.0.1, in default and its own web-old-access group) and what
     the cloud did when it was deleted."""
     state = {'vms': {'vm-old'}, 'deleted': [], 'groups_deleted': [], 'detached': [],
-             'fail_delete': None, 'fail_group': None}
+             'fail_delete': None, 'fail_group': None, 'stopped': set(), 'actions': []}
     groups = [*GROUPS, {'id': 'sg-old', 'name': 'web-old-access', 'vpcId': 'vpc-1', 'ingress': [], 'projectId': 'proj-1'},
               {'id': 'sg-other', 'name': 'web-old-access', 'vpcId': 'vpc-2', 'ingress': [], 'projectId': 'proj-1'}]
 
     def raw(token, vm_id):
         if vm_id not in state['vms']:
             raise ZadaraError('not_found', 'gone', 404)
-        return {'id': vm_id, 'name': 'web-old', 'security_groups': [{'id': 'sg-default'}, {'id': 'sg-old'}]}
+        status = 'shutoff' if vm_id in state['stopped'] else 'active'
+        return {'id': vm_id, 'name': 'web-old', 'status': status,
+                'security_groups': [{'id': 'sg-default'}, {'id': 'sg-old'}]}
+
+    def vm_action(token, vm_id, action, force=False):
+        state['actions'].append((vm_id, action, force))
+        state['stopped'].add(vm_id)
 
     def delete_vm(token, vm_id):
+        if vm_id not in state['stopped']:
+            raise ZadaraError('invalid_request', 'Instance must be stopped before removal', 400)
         if state['fail_delete']:
             raise state['fail_delete']
         state['deleted'].append(vm_id)
@@ -601,6 +609,8 @@ def doomed(fake, monkeypatch):
     monkeypatch.setattr(resources, 'list_security_groups', lambda token: [dict(g) for g in groups])
     monkeypatch.setattr(cloud, 'get_raw_vm', raw)
     monkeypatch.setattr(cloud, 'delete_vm', delete_vm)
+    monkeypatch.setattr(resources, 'vm_action', vm_action)
+    monkeypatch.setattr('apps.compute.launch.DELETE_POLL_SECONDS', 0)
     monkeypatch.setattr(cloud, 'detach_elastic_ip', lambda token, eid: state['detached'].append(eid))
     monkeypatch.setattr(cloud, 'delete_security_group', delete_group)
     return state
@@ -613,6 +623,8 @@ def test_a_deleted_machine_takes_its_address_and_group_with_it(client, signed_in
 
     assert response.status_code == 200, response.content
     data = response.json()['data']
+    # Running: powered off first, as the cloud deletes only a stopped machine.
+    assert doomed['actions'] == [('vm-old', 'stop', True)]
     assert doomed['deleted'] == ['vm-old']
     assert fake.released == ['eip-old'] and data['releasedIps'] == ['94.0.0.1']
     # Only its own group, not the default nor a namesake in another VPC.
@@ -658,8 +670,21 @@ def test_a_machine_slow_to_go_has_its_address_detached_first(fake, doomed, monke
     from apps.compute import launch
 
     monkeypatch.setattr(cloud, 'delete_vm', lambda token, vm_id: doomed['deleted'].append(vm_id))  # stays listed
+    doomed['stopped'].add('vm-old')
 
     result = launch.remove_vm('t', 'vm-old', timeout=0)
 
     assert result['gone'] is False
     assert doomed['detached'] == ['eip-old'] and fake.released == ['eip-old']
+
+
+def test_a_machine_that_will_not_stop_is_not_deleted(fake, doomed, monkeypatch):
+    from apps.compute import launch
+
+    monkeypatch.setattr(resources, 'vm_action', lambda *a, **k: None)  # never stops
+
+    with pytest.raises(ZadaraError) as err:
+        launch.remove_vm('t', 'vm-old', stop_timeout=0)
+
+    assert err.value.code == 'conflict'
+    assert doomed['deleted'] == [] and fake.released == []
