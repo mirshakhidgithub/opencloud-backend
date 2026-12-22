@@ -378,7 +378,10 @@ ZADARA_SYSTEM_VM_DISK_GB = env.int('ZADARA_SYSTEM_VM_DISK_GB', default=4)
 # images are offered — off until their licences are priced.
 VM_INSTANCE_FAMILIES = env.list('VM_INSTANCE_FAMILIES', default=['z2', 'z4', 'z8'])
 VM_MAX_VCPUS = env.int('VM_MAX_VCPUS', default=32)
-VM_ALLOW_WINDOWS = env.bool('VM_ALLOW_WINDOWS', default=False)
+VM_ALLOW_WINDOWS = env.bool('VM_ALLOW_WINDOWS', default=True)
+# Windows Server is offered on sizes from this up only.
+VM_WINDOWS_MIN_VCPUS = env.int('VM_WINDOWS_MIN_VCPUS', default=2)
+VM_WINDOWS_MIN_RAM_MB = env.int('VM_WINDOWS_MIN_RAM_MB', default=4096)
 
 # Fernet key used to encrypt cached Zadara tokens at rest (token vault).
 TOKEN_VAULT_KEY = env('TOKEN_VAULT_KEY', default='')

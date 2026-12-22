@@ -8,6 +8,7 @@ from .views import (
     VmDetailView,
     VmListView,
     VmMetricsView,
+    VmPasswordDataView,
     VmPublicIpView,
 )
 
@@ -20,5 +21,6 @@ urlpatterns = [
     path('vms/<str:vm_id>/actions', VmActionView.as_view(), name='user-vm-actions'),
     path('vms/<str:vm_id>/console', VmConsoleView.as_view(), name='user-vm-console'),
     path('vms/<str:vm_id>/public-ip', VmPublicIpView.as_view(), name='user-vm-public-ip'),
+    path('vms/<str:vm_id>/password-data', VmPasswordDataView.as_view(), name='user-vm-password-data'),
     path('vms/<str:vm_id>/metrics', VmMetricsView.as_view(), name='user-vm-metrics'),
 ]

@@ -236,6 +236,41 @@ class VmPublicIpView(APIView):
         return Response({'data': {'publicIp': public_ip}})
 
 
+def _image_os(token: str, image_id: str | None) -> str | None:
+    """'windows' or 'linux' from the image catalogue; None when unknown."""
+    if not image_id:
+        return None
+    try:
+        image = next((i for i in zadara_launch.list_images(token) if i['id'] == image_id), None)
+    except ZadaraError:
+        return None
+    return image['os'] if image else None
+
+
+class VmPasswordDataView(APIView):
+    """POST /api/v1/user/vms/{id}/password-data — a Windows machine's
+    administrator password, still encrypted with the client's key: it is
+    decrypted in their browser, and the private key never reaches us."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, vm_id: str):
+        token = _token(request)
+        _refuse_system_vm(token, vm_id)
+        name = (request.data.get('name') or '').strip()
+
+        try:
+            data = zadara_launch.get_password_data(token, vm_id)
+        except ZadaraError as err:
+            record(request, 'vm.password_data', resource_type='vm', resource_id=vm_id, resource_name=name,
+                   outcome=AuditLog.FAILURE, error_code=err.code)
+            _fail(err, 'The cloud did not give the password')
+
+        record(request, 'vm.password_data', resource_type='vm', resource_id=vm_id, resource_name=name,
+               detail={'ready': bool(data)})
+        return Response({'data': {'passwordData': data}})
+
+
 class VmDetailView(APIView):
     """GET /api/v1/user/vms/{id} — one machine, with the details a card needs;
     DELETE removes it."""
@@ -253,6 +288,7 @@ class VmDetailView(APIView):
         if system_resources.is_system_vm(vm):
             raise _hidden()
 
+        vm['os'] = _image_os(token, vm.get('imageId'))
         return Response({'data': vm})
 
     def delete(self, request, vm_id: str):

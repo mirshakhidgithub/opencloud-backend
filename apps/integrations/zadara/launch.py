@@ -11,6 +11,9 @@ Elastic IP dialogs, read from its bundle on 2026-12-21):
   POST /api/v2/compute/vms                            see `create_vm`
   DELETE /api/v2/compute/vms/{id}
   PATCH  /api/v2/compute/vms/{id}                     {disable_delete} (delete protection)
+  POST /api/v2/compute/vms/{id}/actions/get-password-data
+                                                      Windows: the administrator password,
+                                                      RSA-encrypted (PKCS#1 v1.5) with the key pair
   POST /api/v2/vpcs/elastic-ips                       {project_id} → {id, public_ip}
   POST /api/v2/vpcs/elastic-ips/association/{id}      {network_interface_id}
   DELETE /api/v2/vpcs/elastic-ips/association/{id}   detach
@@ -162,10 +165,19 @@ def list_images(token: str) -> list[dict]:
     return [normalize_image(i) for i in _items(data, 'machine_images') if isinstance(i, dict)]
 
 
+def _is_rsa(raw: dict) -> bool | None:
+    """Whether a key can carry a Windows password (only RSA encrypts); None
+    when the cloud does not say what kind of key it is."""
+    public_key = raw.get('public_key')
+    if not isinstance(public_key, str) or not public_key.strip():
+        return None
+    return public_key.strip().startswith('ssh-rsa ')
+
+
 def list_key_pairs(token: str) -> list[dict]:
     data = _cached_get(KEY_PAIRS_PATH, token)
     return [
-        {'name': str(k.get('name') or ''), 'fingerprint': k.get('fingerprint') or ''}
+        {'name': str(k.get('name') or ''), 'fingerprint': k.get('fingerprint') or '', 'rsa': _is_rsa(k)}
         for k in _items(data, 'key_pairs')
         if isinstance(k, dict) and k.get('name')
     ]
@@ -278,6 +290,20 @@ def associate_elastic_ip(token: str, eip_id: str, network_interface_id: str) -> 
 def detach_elastic_ip(token: str, eip_id: str) -> None:
     _write('DELETE', f'{ELASTIC_IPS_PATH}/association/{eip_id}', token, what='detach the public address')
     invalidate(token)
+
+
+def get_password_data(token: str, vm_id: str) -> str | None:
+    """A Windows machine's administrator password, base64 of the RSA-encrypted
+    bytes, as the console's "Get password" asks for it; None until the machine
+    has set it (some minutes after its first boot)."""
+    data = _write('POST', f'{CREATE_VM_PATH}/{vm_id}/actions/get-password-data', token, what='read the password')
+    if isinstance(data, str):
+        value = data
+    elif isinstance(data, dict):
+        value = data.get('password_data') or data.get('passwordData') or data.get('password-data')
+    else:
+        value = None
+    return value.strip() if isinstance(value, str) and value.strip() else None
 
 
 def set_delete_protection(token: str, vm_id: str, on: bool) -> None:

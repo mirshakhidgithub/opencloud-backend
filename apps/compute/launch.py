@@ -48,7 +48,8 @@ PASSWORD_MIN = 10
 # Ports a machine's own group can open to the internet (`<name>-access`). The
 # VPC's default group lets in only its own members, so without one a machine
 # with a public address answers nothing from outside.
-OPEN_PORTS = {'ssh': 22, 'http': 80, 'https': 443}
+OPEN_PORTS = {'ssh': 22, 'rdp': 3389, 'http': 80, 'https': 443}
+WINDOWS_LOGIN = 'Administrator'
 ACCESS_GROUP_SUFFIX = '-access'
 
 # How long to wait for the new machine's network interface before giving up on
@@ -242,9 +243,12 @@ def _images(raw: list[dict]) -> list[dict]:
                 'os': image['os'],
                 'minDiskGiB': max(image['minDiskGiB'], 1),
                 'own': image['scope'] != 'public',
-                'login': default_login(image['rawName']) if image['os'] == 'linux' else None,
+                'login': default_login(image['rawName']) if image['os'] == 'linux' else WINDOWS_LOGIN,
             }
         )
+        if image['os'] == 'windows':
+            images[-1]['minVcpus'] = settings.VM_WINDOWS_MIN_VCPUS
+            images[-1]['minRamMB'] = settings.VM_WINDOWS_MIN_RAM_MB
     images.sort(key=lambda i: (i['own'], i['name'].lower()))
     return images
 
@@ -423,6 +427,10 @@ def validate(data: dict, offer: dict) -> dict:
     if size is None:
         raise _bad('This size does not fit into what the account has left.', 'size', code='limit_reached')
 
+    if size['vcpus'] < image.get('minVcpus', 0) or size['ramMB'] < image.get('minRamMB', 0):
+        raise _bad(f'This image needs at least {image["minVcpus"]} vCPU and {image["minRamMB"] // MB_PER_GB} GB RAM.',
+                   'size')
+
     volume_type = next((v for v in offer['volumeTypes'] if v['id'] == _text(data, 'volumeTypeId')), None)
     if volume_type is None:
         raise _bad('Choose a disk type from the list.', 'volumeTypeId')
@@ -460,11 +468,19 @@ def validate(data: dict, offer: dict) -> dict:
     password = data.get('password') if isinstance(data.get('password'), str) else ''
     new_key = None
 
-    if key_pair and key_pair not in {k['name'] for k in offer['keyPairs']}:
-        raise _bad('No such SSH key in this project.', 'keyPair')
+    windows = image['os'] == 'windows'
+    if key_pair:
+        known = next((k for k in offer['keyPairs'] if k['name'] == key_pair), None)
+        if known is None:
+            raise _bad('No such SSH key in this project.', 'keyPair')
+        if windows and known.get('rsa') is False:
+            raise _bad('Windows needs an RSA key: its administrator password is encrypted with it.', 'keyPair')
     if public_key:
         if not PUBLIC_KEY_RE.match(public_key) or len(public_key) > 16384:
             raise _bad('This does not look like an OpenSSH public key.', 'publicKey')
+        if windows and not public_key.startswith('ssh-rsa '):
+            raise _bad('Windows needs an RSA key (ssh-rsa): its administrator password is encrypted with it.',
+                       'publicKey')
         key_name = _text(data, 'keyName') or f'{name}-key'
         if not KEY_NAME_RE.match(key_name):
             raise _bad('Key name: Latin letters, digits, ".", "_" and "-".', 'keyName')
@@ -482,6 +498,8 @@ def validate(data: dict, offer: dict) -> dict:
 
     if image['os'] == 'linux' and not key_pair and not password:
         raise _bad('Choose how to sign in: an SSH key or a password.', 'access')
+    if windows and not key_pair:
+        raise _bad('Windows needs an RSA key: its administrator password is encrypted with it.', 'access')
 
     open_ports = data.get('openPorts') or []
     if not isinstance(open_ports, list) or not all(p in OPEN_PORTS for p in open_ports):

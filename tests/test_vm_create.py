@@ -209,7 +209,8 @@ def test_only_paid_disk_types_are_offered_with_the_space_left(client, signed_in,
     assert [(t['id'], t['freeGiB']) for t in types] == [(SSD, 80)]
 
 
-def test_the_clouds_images_installers_and_windows_are_not_offered(client, signed_in, fake, acme):
+def test_the_clouds_images_installers_and_windows_are_not_offered(client, signed_in, fake, acme, settings):
+    settings.VM_ALLOW_WINDOWS = False
     signed_in(account='acme')
 
     images = offer(client)['images']
@@ -329,7 +330,7 @@ def test_a_machine_is_made_with_the_users_own_token(client, signed_in, fake, acm
     ({'volumeTypeId': HDD}, 'volumeTypeId'),  # not paid for
     ({'diskGiB': 81}, 'diskGiB'),             # 80 GiB left
     ({'imageId': 'img-debian', 'diskGiB': 15}, 'diskGiB'),  # the image needs 20
-    ({'imageId': 'img-win'}, 'imageId'),
+    ({'imageId': 'img-win'}, 'diskGiB'),     # Windows needs 40
     ({'imageId': 'img-dns'}, 'imageId'),
     ({'subnetId': 'net-other'}, 'subnetId'),
     ({'securityGroupIds': ['sg-elsewhere']}, 'securityGroupIds'),
@@ -741,3 +742,103 @@ def test_a_machine_can_be_made_protected_from_deletion(client, signed_in, fake, 
     assert fake.created[0][1]['protect'] is True
     assert create(client, name='web-2').status_code == 201
     assert fake.created[1][1]['protect'] is False
+
+
+# --- Windows -----------------------------------------------------------------
+
+RSA_KEY = 'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC7 me@laptop'
+WIN = {'imageId': 'img-win', 'size': 'z2.large', 'diskGiB': 40, 'keyPair': 'laptop'}
+
+
+def test_windows_is_offered_with_its_login_and_minimum_size(client, signed_in, fake, acme):
+    signed_in(account='acme')
+
+    win = next(i for i in offer(client)['images'] if i['id'] == 'img-win')
+
+    assert (win['login'], win['minVcpus'], win['minRamMB']) == ('Administrator', 2, 4096)
+
+
+def test_windows_signs_in_with_an_rsa_key(client, signed_in, fake, acme):
+    signed_in(account='acme')
+
+    response = create(client, **WIN)
+
+    assert response.status_code == 201, response.content
+    args = fake.created[0][1]
+    assert args['key_pair'] == 'laptop' and args['user_data'] is None
+    assert response.json()['meta']['login'] == 'Administrator'
+
+
+@pytest.mark.parametrize('changes, field', [
+    ({'size': 'z2.medium'}, 'size'),                                    # 1 vCPU, 2 GB
+    ({'keyPair': None, 'password': 'Secret12345'}, 'password'),         # no cloud-init password
+    ({'keyPair': None}, 'access'),
+    ({'keyPair': None, 'publicKey': 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI me'}, 'publicKey'),
+])
+def test_what_windows_cannot_take_is_refused(client, signed_in, fake, acme, changes, field):
+    signed_in(account='acme')
+
+    response = create(client, **{**WIN, **changes})
+
+    assert response.status_code == 400, response.content
+    assert response.json()['error']['details']['field'] == field
+    assert fake.created == []
+
+
+def test_windows_takes_a_pasted_rsa_key(client, signed_in, fake, acme):
+    signed_in(account='acme')
+
+    response = create(client, **{**WIN, 'keyPair': None, 'publicKey': RSA_KEY})
+
+    assert response.status_code == 201, response.content
+    assert fake.created[0][1]['key_pair'] == 'web-1-key'
+
+
+def test_a_key_known_not_to_be_rsa_is_refused_for_windows(client, signed_in, fake, acme):
+    fake.keys = [{'name': 'laptop', 'fingerprint': 'aa', 'rsa': False}]
+    signed_in(account='acme')
+
+    response = create(client, **WIN)
+
+    assert response.status_code == 400
+    assert response.json()['error']['details']['field'] == 'keyPair'
+
+
+def test_rdp_is_opened_in_the_machines_own_group(client, signed_in, fake, acme, groups):
+    signed_in(account='acme')
+
+    response = create(client, **WIN, openPorts=['rdp', 'https'])
+
+    assert response.status_code == 201, response.content
+    assert [r['from_port'] for r in groups['created'][0]['ingress']] == [3389, 443]
+
+
+def test_the_encrypted_password_is_handed_over_as_is(client, signed_in, fake, acme, monkeypatch):
+    monkeypatch.setattr(resources, 'get_vm', lambda token, vm_id: {'id': vm_id, 'name': 'win-1', 'tags': []})
+    monkeypatch.setattr(cloud, 'get_password_data', lambda token, vm_id: 'c2VjcmV0')
+    signed_in(account='acme')
+
+    response = client.post('/api/v1/user/vms/vm-win/password-data', {'name': 'win-1'}, content_type='application/json')
+
+    assert response.status_code == 200, response.content
+    assert response.json()['data'] == {'passwordData': 'c2VjcmV0'}
+    entry = AuditLog.objects.get(action='vm.password_data')
+    assert entry.detail == {'ready': True} and 'c2VjcmV0' not in str(entry.__dict__)
+
+
+@pytest.mark.parametrize('body, expected', [
+    ({'password_data': ' c2VjcmV0\n'}, 'c2VjcmV0'),
+    ({'passwordData': 'c2VjcmV0'}, 'c2VjcmV0'),
+    ({'password_data': ''}, None),
+    (None, None),
+])
+def test_the_password_data_is_read_from_the_clouds_answer(monkeypatch, body, expected):
+    monkeypatch.setattr(cloud, '_write', lambda *a, **k: body)
+
+    assert cloud.get_password_data('t', 'vm-1') == expected
+
+
+def test_a_key_pair_says_whether_it_is_rsa():
+    assert cloud._is_rsa({'public_key': RSA_KEY}) is True
+    assert cloud._is_rsa({'public_key': 'ssh-ed25519 AAAA me'}) is False
+    assert cloud._is_rsa({}) is None
