@@ -407,6 +407,19 @@ def _check_password(password: str) -> None:
         raise _bad('The password has characters that cannot be used.', 'password')
 
 
+def _key_body(public_key) -> str | None:
+    """The type and key of an OpenSSH public key, without its comment."""
+    parts = public_key.split() if isinstance(public_key, str) else []
+    return ' '.join(parts[:2]) if len(parts) >= 2 else None
+
+
+def _free_key_name(base: str, taken: set[str]) -> str:
+    """`web-1-key`, or `web-1-key-2`… when a machine of that name had one."""
+    if base not in taken:
+        return base
+    return next(f'{base}-{n}' for n in range(2, len(taken) + 3) if f'{base}-{n}' not in taken)
+
+
 def validate(data: dict, offer: dict) -> dict:
     """The request, checked against what `options` offered. Returns the
     arguments for `launch.create_vm` plus what is done after it."""
@@ -481,12 +494,16 @@ def validate(data: dict, offer: dict) -> dict:
         if windows and not public_key.startswith('ssh-rsa '):
             raise _bad('Windows needs an RSA key (ssh-rsa): its administrator password is encrypted with it.',
                        'publicKey')
-        key_name = _text(data, 'keyName') or f'{name}-key'
+        taken = {k['name'] for k in offer['keyPairs']}
+        key_name = _text(data, 'keyName') or _free_key_name(f'{name}-key', taken)
         if not KEY_NAME_RE.match(key_name):
             raise _bad('Key name: Latin letters, digits, ".", "_" and "-".', 'keyName')
-        if key_name in {k['name'] for k in offer['keyPairs']}:
+        same = next((k for k in offer['keyPairs'] if k['name'] == key_name), None)
+        if same is not None and _key_body(same.get('publicKey')) != _key_body(public_key):
             raise _bad('A key with this name already exists; pick it from the list or rename.', 'keyName')
-        new_key = {'name': key_name, 'publicKey': public_key}
+        # The same key already there (a retry after the machine failed): used
+        # as it is, not added again.
+        new_key = None if same is not None else {'name': key_name, 'publicKey': public_key}
         key_pair = key_name
 
     user_data = None

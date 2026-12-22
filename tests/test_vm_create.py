@@ -843,3 +843,34 @@ def test_a_key_pair_says_whether_it_is_rsa():
     assert cloud._is_rsa({'public_key': RSA_KEY}) is True
     assert cloud._is_rsa({'public_key': 'ssh-ed25519 AAAA me'}) is False
     assert cloud._is_rsa({}) is None
+
+
+def test_a_new_key_takes_a_free_name_when_the_default_is_taken(client, signed_in, fake, acme):
+    fake.keys = [{'name': 'web-1-key', 'fingerprint': 'aa', 'rsa': True}]
+    signed_in(account='acme')
+
+    response = create(client, **{**WIN, 'keyPair': None, 'publicKey': RSA_KEY})
+
+    assert response.status_code == 201, response.content
+    assert fake.created[0][1]['key_pair'] == 'web-1-key-2'
+
+
+def test_a_retry_reuses_the_key_the_failed_attempt_added(client, signed_in, fake, acme):
+    fake.keys = [{'name': 'win-key', 'fingerprint': 'aa', 'rsa': True, 'publicKey': f'{RSA_KEY} other-comment'}]
+    signed_in(account='acme')
+
+    response = create(client, **{**WIN, 'keyPair': None, 'publicKey': RSA_KEY, 'keyName': 'win-key'})
+
+    assert response.status_code == 201, response.content
+    assert fake.created[0][1]['key_pair'] == 'win-key'
+    assert [k['name'] for k in fake.keys] == ['win-key']
+
+
+def test_a_different_key_under_a_taken_name_is_refused(client, signed_in, fake, acme):
+    fake.keys = [{'name': 'win-key', 'fingerprint': 'aa', 'rsa': True, 'publicKey': 'ssh-rsa AAAAother me'}]
+    signed_in(account='acme')
+
+    response = create(client, **{**WIN, 'keyPair': None, 'publicKey': RSA_KEY, 'keyName': 'win-key'})
+
+    assert response.status_code == 400
+    assert response.json()['error']['details']['field'] == 'keyName'

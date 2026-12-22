@@ -177,7 +177,12 @@ def _is_rsa(raw: dict) -> bool | None:
 def list_key_pairs(token: str) -> list[dict]:
     data = _cached_get(KEY_PAIRS_PATH, token)
     return [
-        {'name': str(k.get('name') or ''), 'fingerprint': k.get('fingerprint') or '', 'rsa': _is_rsa(k)}
+        {
+            'name': str(k.get('name') or ''),
+            'fingerprint': k.get('fingerprint') or '',
+            'rsa': _is_rsa(k),
+            'publicKey': k.get('public_key') if isinstance(k.get('public_key'), str) else None,
+        }
         for k in _items(data, 'key_pairs')
         if isinstance(k, dict) and k.get('name')
     ]
