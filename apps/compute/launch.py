@@ -54,6 +54,9 @@ ACCESS_GROUP_SUFFIX = '-access'
 # How long to wait for the new machine's network interface before giving up on
 # attaching its public address in the same request (the client can retry).
 PORT_WAIT_SECONDS = 20
+# How long a delete waits for the machine to be gone before tidying up after it.
+DELETE_WAIT_SECONDS = 60
+DELETE_POLL_SECONDS = 3
 PORT_POLL_SECONDS = 2
 
 
@@ -554,3 +557,82 @@ def attach_public_ip(token: str, project_id: str, port: str) -> dict:
             pass
         raise
     return eip
+
+
+# ---------------------------------------------------------------------------
+# Deleting a machine, and what was made for it
+# ---------------------------------------------------------------------------
+
+
+def _group_ids(raw: dict) -> set[str]:
+    ids = set()
+    for g in raw.get('security_groups') or []:
+        if isinstance(g, str):
+            ids.add(g)
+        elif isinstance(g, dict):
+            gid = g.get('id') or g.get('security_group_id')
+            if gid:
+                ids.add(str(gid))
+    return ids
+
+
+def _wait_gone(token: str, vm_id: str, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            cloud.get_raw_vm(token, vm_id)
+        except ZadaraError as err:
+            if err.code == 'not_found':
+                return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(DELETE_POLL_SECONDS)
+
+
+def remove_vm(token: str, vm_id: str, *, timeout: float = DELETE_WAIT_SECONDS) -> dict:
+    """Delete a machine, then give back its public addresses (so the account may
+    take them again) and delete the `<name>-access` group made with it.
+
+    The machine's own delete is the only step that can fail the request: what
+    cannot be tidied up after it is reported in `leftovers`, never raised.
+    """
+    raw = cloud.get_raw_vm(token, vm_id)
+    name = str(raw.get('name') or '')
+    eips = [e for e in zadara_resources.list_elastic_ips(token) if e['instanceId'] == vm_id and e['id']]
+    vm_groups = _group_ids(raw)
+    access_name = f'{name}{ACCESS_GROUP_SUFFIX}' if name else None
+    access = [
+        g
+        for g in zadara_resources.list_security_groups(token)
+        if access_name and g['name'] == access_name and (not vm_groups or g['id'] in vm_groups)
+    ]
+
+    cloud.delete_vm(token, vm_id)
+
+    result = {'name': name, 'releasedIps': [], 'deletedGroups': [], 'leftovers': []}
+    gone = _wait_gone(token, vm_id, timeout)
+
+    for eip in eips:
+        try:
+            if not gone:
+                cloud.detach_elastic_ip(token, eip['id'])
+            cloud.release_elastic_ip(token, eip['id'])
+            result['releasedIps'].append(eip['publicIp'])
+        except ZadaraError:
+            # Detaching may fail because the machine already let go of it.
+            try:
+                cloud.release_elastic_ip(token, eip['id'])
+                result['releasedIps'].append(eip['publicIp'])
+            except ZadaraError:
+                result['leftovers'].append({'type': 'public_ip', 'id': eip['id'], 'name': eip['publicIp']})
+
+    for group in access:
+        # A group still held by the machine cannot go; it is left if so.
+        try:
+            cloud.delete_security_group(token, group['id'])
+            result['deletedGroups'].append(group['name'])
+        except ZadaraError:
+            result['leftovers'].append({'type': 'security_group', 'id': group['id'], 'name': group['name']})
+
+    result['gone'] = gone
+    return result

@@ -9,8 +9,10 @@ Elastic IP dialogs, read from its bundle on 2026-12-21):
   GET  /api/v2/compute/key-pairs                      the project's SSH keys
   POST /api/v2/compute/key-pairs                      {name, public_key}
   POST /api/v2/compute/vms                            see `create_vm`
+  DELETE /api/v2/compute/vms/{id}
   POST /api/v2/vpcs/elastic-ips                       {project_id} → {id, public_ip}
   POST /api/v2/vpcs/elastic-ips/association/{id}      {network_interface_id}
+  DELETE /api/v2/vpcs/elastic-ips/association/{id}   detach
   DELETE /api/v2/vpcs/elastic-ips/{id}
   POST /api/v2/vpcs/security-groups                   {name, description, vpc_id}
   POST /api/v2/vpcs/security-groups/{id}/actions/set_rules
@@ -268,6 +270,17 @@ def associate_elastic_ip(token: str, eip_id: str, network_interface_id: str) -> 
         {'network_interface_id': network_interface_id},
         what='attach the public address',
     )
+    invalidate(token)
+
+
+def detach_elastic_ip(token: str, eip_id: str) -> None:
+    _write('DELETE', f'{ELASTIC_IPS_PATH}/association/{eip_id}', token, what='detach the public address')
+    invalidate(token)
+
+
+def delete_vm(token: str, vm_id: str) -> None:
+    """Ask the cloud to delete a machine; it goes away asynchronously."""
+    _write('DELETE', f'{CREATE_VM_PATH}/{vm_id}', token, what='delete the machine')
     invalidate(token)
 
 

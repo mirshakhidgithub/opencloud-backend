@@ -567,3 +567,99 @@ def test_a_group_whose_rules_failed_is_deleted(monkeypatch):
         cloud.create_security_group('t', name='a-access', vpc_id='v', description='d', ingress=[])
 
     assert calls[-1] == ('DELETE', '/api/v2/vpcs/security-groups/sg-1')
+
+
+# --- deleting a machine ------------------------------------------------------
+
+
+@pytest.fixture
+def doomed(fake, monkeypatch):
+    """vm-old (94.0.0.1, in default and its own web-old-access group) and what
+    the cloud did when it was deleted."""
+    state = {'vms': {'vm-old'}, 'deleted': [], 'groups_deleted': [], 'detached': [],
+             'fail_delete': None, 'fail_group': None}
+    groups = [*GROUPS, {'id': 'sg-old', 'name': 'web-old-access', 'vpcId': 'vpc-1', 'ingress': [], 'projectId': 'proj-1'},
+              {'id': 'sg-other', 'name': 'web-old-access', 'vpcId': 'vpc-2', 'ingress': [], 'projectId': 'proj-1'}]
+
+    def raw(token, vm_id):
+        if vm_id not in state['vms']:
+            raise ZadaraError('not_found', 'gone', 404)
+        return {'id': vm_id, 'name': 'web-old', 'security_groups': [{'id': 'sg-default'}, {'id': 'sg-old'}]}
+
+    def delete_vm(token, vm_id):
+        if state['fail_delete']:
+            raise state['fail_delete']
+        state['deleted'].append(vm_id)
+        state['vms'].discard(vm_id)
+
+    def delete_group(token, gid, quiet=False):
+        if state['fail_group']:
+            raise state['fail_group']
+        state['groups_deleted'].append(gid)
+
+    monkeypatch.setattr(resources, 'get_vm', lambda token, vm_id: {'id': vm_id, 'name': 'web-old', 'tags': []})
+    monkeypatch.setattr(resources, 'list_security_groups', lambda token: [dict(g) for g in groups])
+    monkeypatch.setattr(cloud, 'get_raw_vm', raw)
+    monkeypatch.setattr(cloud, 'delete_vm', delete_vm)
+    monkeypatch.setattr(cloud, 'detach_elastic_ip', lambda token, eid: state['detached'].append(eid))
+    monkeypatch.setattr(cloud, 'delete_security_group', delete_group)
+    return state
+
+
+def test_a_deleted_machine_takes_its_address_and_group_with_it(client, signed_in, fake, acme, doomed):
+    signed_in(account='acme')
+
+    response = client.delete('/api/v1/user/vms/vm-old')
+
+    assert response.status_code == 200, response.content
+    data = response.json()['data']
+    assert doomed['deleted'] == ['vm-old']
+    assert fake.released == ['eip-old'] and data['releasedIps'] == ['94.0.0.1']
+    # Only its own group, not the default nor a namesake in another VPC.
+    assert doomed['groups_deleted'] == ['sg-old']
+    assert data['leftovers'] == []
+    assert AuditLog.objects.get(action='vm.delete').outcome == AuditLog.SUCCESS
+
+
+def test_what_could_not_be_tidied_is_reported_not_raised(client, signed_in, fake, acme, doomed):
+    doomed['fail_group'] = ZadaraError('conflict', 'in use', 409)
+    signed_in(account='acme')
+
+    response = client.delete('/api/v1/user/vms/vm-old')
+
+    assert response.status_code == 200, response.content
+    assert response.json()['data']['leftovers'] == [{'type': 'security_group', 'id': 'sg-old', 'name': 'web-old-access'}]
+
+
+def test_a_refused_delete_keeps_everything(client, signed_in, fake, acme, doomed):
+    doomed['fail_delete'] = ZadaraError('forbidden', 'protected', 403)
+    signed_in(account='acme')
+
+    response = client.delete('/api/v1/user/vms/vm-old')
+
+    assert response.status_code == 403
+    assert fake.released == [] and doomed['groups_deleted'] == []
+    assert AuditLog.objects.get(action='vm.delete').outcome == AuditLog.FAILURE
+
+
+def test_the_clouds_own_machine_cannot_be_deleted(client, signed_in, fake, acme, doomed, monkeypatch):
+    from apps.accounts import system_resources
+
+    monkeypatch.setattr(system_resources, 'is_system_vm', lambda vm: True)
+    signed_in(account='acme')
+
+    response = client.delete('/api/v1/user/vms/vm-old')
+
+    assert response.status_code == 404
+    assert doomed['deleted'] == []
+
+
+def test_a_machine_slow_to_go_has_its_address_detached_first(fake, doomed, monkeypatch):
+    from apps.compute import launch
+
+    monkeypatch.setattr(cloud, 'delete_vm', lambda token, vm_id: doomed['deleted'].append(vm_id))  # stays listed
+
+    result = launch.remove_vm('t', 'vm-old', timeout=0)
+
+    assert result['gone'] is False
+    assert doomed['detached'] == ['eip-old'] and fake.released == ['eip-old']

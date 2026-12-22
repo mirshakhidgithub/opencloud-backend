@@ -236,7 +236,8 @@ class VmPublicIpView(APIView):
 
 
 class VmDetailView(APIView):
-    """GET /api/v1/user/vms/{id} — one machine, with the details a card needs."""
+    """GET /api/v1/user/vms/{id} — one machine, with the details a card needs;
+    DELETE removes it."""
 
     permission_classes = [IsAuthenticated]
 
@@ -252,6 +253,24 @@ class VmDetailView(APIView):
             raise _hidden()
 
         return Response({'data': vm})
+
+    def delete(self, request, vm_id: str):
+        """Delete the machine, with its public addresses and its own access group."""
+        token = _token(request)
+        _refuse_system_vm(token, vm_id)
+        name = (request.data.get('name') or '').strip()
+
+        try:
+            result = launch.remove_vm(token, vm_id)
+        except ZadaraError as err:
+            record(request, 'vm.delete', resource_type='vm', resource_id=vm_id, resource_name=name,
+                   outcome=AuditLog.FAILURE, error_code=err.code)
+            _fail(err, 'The cloud did not delete the machine')
+
+        record(request, 'vm.delete', resource_type='vm', resource_id=vm_id, resource_name=result['name'] or name,
+               detail={k: result[k] for k in ('releasedIps', 'deletedGroups', 'leftovers', 'gone')})
+
+        return Response({'data': {'id': vm_id, **result}})
 
 
 class VmActionView(APIView):
