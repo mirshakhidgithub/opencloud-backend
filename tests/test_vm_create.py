@@ -747,7 +747,28 @@ def test_a_machine_can_be_made_protected_from_deletion(client, signed_in, fake, 
 # --- Windows -----------------------------------------------------------------
 
 RSA_KEY = 'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC7 me@laptop'
-WIN = {'imageId': 'img-win', 'size': 'z2.large', 'diskGiB': 40, 'keyPair': 'laptop'}
+WIN = {'imageId': 'img-win', 'size': 'z2.large', 'diskGiB': 40, 'keyPair': None}
+
+
+def _rsa_pair():
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL,
+                            serialization.NoEncryption()).decode()
+    public = key.public_key().public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH)
+    return key, pem, f'{public.decode()} win-1-key'
+
+
+def _project_key(**fields):
+    from apps.compute import launch as compute_launch
+    from apps.compute.models import ProjectKey
+
+    key, pem, public = _rsa_pair()
+    made = ProjectKey.objects.create(**{'project_id': 'proj-1', 'key_name': 'opencloud-windows', 'key_id': 'kp-w',
+                                        'public_key': public, 'private_key': compute_launch.seal(pem), **fields})
+    return made, key
 
 
 def test_windows_is_offered_with_its_login_and_minimum_size(client, signed_in, fake, acme):
@@ -758,51 +779,101 @@ def test_windows_is_offered_with_its_login_and_minimum_size(client, signed_in, f
     assert (win['login'], win['minVcpus'], win['minRamMB']) == ('Administrator', 2, 4096)
 
 
-def test_windows_signs_in_with_an_rsa_key(client, signed_in, fake, acme):
+def test_the_first_windows_machine_makes_the_projects_key(client, signed_in, fake, acme):
+    from apps.compute.models import MachineKey, ProjectKey
+
     signed_in(account='acme')
 
     response = create(client, **WIN)
 
     assert response.status_code == 201, response.content
     args = fake.created[0][1]
-    assert args['key_pair'] == 'laptop' and args['user_data'] is None
+    assert args['key_pair'] == 'opencloud-windows' and args['user_data'] is None
     assert response.json()['meta']['login'] == 'Administrator'
+    kept = ProjectKey.objects.get(project_id='proj-1')
+    assert kept.public_key.startswith('ssh-rsa ') and kept.private_key and 'PRIVATE KEY' not in kept.private_key
+    assert MachineKey.objects.get(vm_id='vm-new').project_key == kept
+    assert AuditLog.objects.filter(action='keypair.create', resource_name='opencloud-windows').count() == 1
 
 
-@pytest.mark.parametrize('changes, field', [
-    ({'size': 'z2.medium'}, 'size'),                                    # 1 vCPU, 2 GB
-    ({'keyPair': None, 'password': 'Q7x!Secret-123'}, 'access'),        # no first-boot script on these images
-    ({'password': 'Q7x!Secret-123'}, 'access'),                         # not even beside a key
-    ({'keyPair': None}, 'access'),
-    ({'keyPair': None, 'publicKey': 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI me'}, 'publicKey'),
-])
-def test_what_windows_cannot_take_is_refused(client, signed_in, fake, acme, changes, field):
-    signed_in(account='acme')
+def test_later_windows_machines_reuse_the_projects_key(client, signed_in, fake, acme):
+    from apps.compute.models import ProjectKey
 
-    response = create(client, **{**WIN, **changes})
-
-    assert response.status_code == 400, response.content
-    assert response.json()['error']['details']['field'] == field
-    assert fake.created == []
-
-
-def test_windows_takes_a_pasted_rsa_key(client, signed_in, fake, acme):
-    signed_in(account='acme')
-
-    response = create(client, **{**WIN, 'keyPair': None, 'publicKey': RSA_KEY})
-
-    assert response.status_code == 201, response.content
-    assert fake.created[0][1]['key_pair'] == 'web-1-key'
-
-
-def test_a_key_known_not_to_be_rsa_is_refused_for_windows(client, signed_in, fake, acme):
-    fake.keys = [{'name': 'laptop', 'fingerprint': 'aa', 'rsa': False}]
+    kept, _ = _project_key()
+    fake.keys.append({'name': 'opencloud-windows', 'fingerprint': 'w', 'publicKey': kept.public_key})
     signed_in(account='acme')
 
     response = create(client, **WIN)
 
+    assert response.status_code == 201, response.content
+    assert fake.created[0][1]['key_pair'] == 'opencloud-windows'
+    assert [k['name'] for k in fake.keys].count('opencloud-windows') == 1
+    assert ProjectKey.objects.count() == 1
+    assert not AuditLog.objects.filter(action='keypair.create').exists()
+
+
+def test_a_projects_key_deleted_in_the_console_is_put_back(client, signed_in, fake, acme):
+    kept, _ = _project_key()
+    signed_in(account='acme')
+
+    response = create(client, **WIN)
+
+    assert response.status_code == 201, response.content
+    assert any(k['name'] == 'opencloud-windows' for k in fake.keys)
+    assert fake.created[0][1]['key_pair'] == 'opencloud-windows'
+
+
+def test_a_key_of_someone_elses_under_the_name_is_left_alone(client, signed_in, fake, acme):
+    from apps.compute.models import ProjectKey
+
+    fake.keys.append({'name': 'opencloud-windows', 'fingerprint': 'x', 'publicKey': RSA_KEY})
+    signed_in(account='acme')
+
+    response = create(client, **WIN)
+
+    assert response.status_code == 201, response.content
+    assert fake.created[0][1]['key_pair'] == 'opencloud-windows-2'
+    assert ProjectKey.objects.get().key_name == 'opencloud-windows-2'
+
+
+@pytest.mark.parametrize('changes', [
+    {'keyPair': 'laptop'},
+    {'password': 'Q7x!Secret-123'},
+    {'publicKey': RSA_KEY, 'privateKey': 'whatever'},
+])
+def test_a_windows_machine_ignores_any_access_an_older_page_sends(client, signed_in, fake, acme, changes):
+    signed_in(account='acme')
+
+    response = create(client, **{**WIN, **changes})
+
+    assert response.status_code == 201, response.content
+    args = fake.created[0][1]
+    assert args['key_pair'] == 'opencloud-windows' and args['user_data'] is None
+    assert [k['name'] for k in fake.keys] == ['laptop', 'opencloud-windows']
+
+
+def test_windows_needs_its_minimum_size(client, signed_in, fake, acme):
+    signed_in(account='acme')
+
+    response = create(client, **{**WIN, 'size': 'z2.medium'})
+
     assert response.status_code == 400
-    assert response.json()['error']['details']['field'] == 'keyPair'
+    assert response.json()['error']['details']['field'] == 'size'
+    assert fake.created == []
+
+
+def test_a_key_the_cloud_refuses_makes_no_machine(client, signed_in, fake, acme, monkeypatch):
+    def refuse(token, name, public_key):
+        raise ZadaraError('forbidden', 'no', 403)
+
+    monkeypatch.setattr(cloud, 'import_key_pair', refuse)
+    signed_in(account='acme')
+
+    response = create(client, **WIN)
+
+    assert response.status_code == 403
+    assert fake.created == []
+    assert AuditLog.objects.get(action='keypair.create').outcome == AuditLog.FAILURE
 
 
 def test_rdp_is_opened_in_the_machines_own_group(client, signed_in, fake, acme, groups):
@@ -845,92 +916,63 @@ def test_a_key_pair_says_whether_it_is_rsa():
     assert cloud._is_rsa({}) is None
 
 
+# --- a key made for a Linux machine ------------------------------------------
+
 def test_a_new_key_takes_a_free_name_when_the_default_is_taken(client, signed_in, fake, acme):
     fake.keys = [{'name': 'web-1-key', 'fingerprint': 'aa', 'rsa': True}]
     signed_in(account='acme')
 
-    response = create(client, **{**WIN, 'keyPair': None, 'publicKey': RSA_KEY})
+    response = create(client, keyPair=None, publicKey=RSA_KEY)
 
     assert response.status_code == 201, response.content
     assert fake.created[0][1]['key_pair'] == 'web-1-key-2'
 
 
 def test_a_retry_reuses_the_key_the_failed_attempt_added(client, signed_in, fake, acme):
-    fake.keys = [{'name': 'win-key', 'fingerprint': 'aa', 'rsa': True, 'publicKey': f'{RSA_KEY} other-comment'}]
+    fake.keys = [{'name': 'web-key', 'fingerprint': 'aa', 'rsa': True, 'publicKey': f'{RSA_KEY} other-comment'}]
     signed_in(account='acme')
 
-    response = create(client, **{**WIN, 'keyPair': None, 'publicKey': RSA_KEY, 'keyName': 'win-key'})
+    response = create(client, keyPair=None, publicKey=RSA_KEY, keyName='web-key')
 
     assert response.status_code == 201, response.content
-    assert fake.created[0][1]['key_pair'] == 'win-key'
-    assert [k['name'] for k in fake.keys] == ['win-key']
+    assert fake.created[0][1]['key_pair'] == 'web-key'
+    assert [k['name'] for k in fake.keys] == ['web-key']
 
 
 def test_a_different_key_under_a_taken_name_is_refused(client, signed_in, fake, acme):
-    fake.keys = [{'name': 'win-key', 'fingerprint': 'aa', 'rsa': True, 'publicKey': 'ssh-rsa AAAAother me'}]
+    fake.keys = [{'name': 'web-key', 'fingerprint': 'aa', 'rsa': True, 'publicKey': 'ssh-rsa AAAAother me'}]
     signed_in(account='acme')
 
-    response = create(client, **{**WIN, 'keyPair': None, 'publicKey': RSA_KEY, 'keyName': 'win-key'})
+    response = create(client, keyPair=None, publicKey=RSA_KEY, keyName='web-key')
 
     assert response.status_code == 400
     assert response.json()['error']['details']['field'] == 'keyName'
 
 
-# --- a Windows key kept, its password shown again, the key gone with the machine ---
+# --- the Windows password shown again; which key goes with a machine ---------
 
-def _rsa_pair():
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric import rsa
-
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL,
-                            serialization.NoEncryption()).decode()
-    public = key.public_key().public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH)
-    return key, pem, f'{public.decode()} win-1-key'
-
-
-def test_a_windows_key_made_in_the_browser_is_kept_sealed(client, signed_in, fake, acme):
-    from apps.compute.models import MachineKey
-
-    _, pem, public = _rsa_pair()
-    signed_in(account='acme')
-
-    response = create(client, **{**WIN, 'keyPair': None, 'publicKey': public, 'privateKey': pem, 'keyName': 'win-1-key'})
-
-    assert response.status_code == 201, response.content
-    kept = MachineKey.objects.get(vm_id='vm-new')
-    assert kept.key_name == 'win-1-key'
-    assert kept.private_key and 'PRIVATE KEY' not in kept.private_key
-
-
-def test_a_private_key_of_another_pair_is_refused(client, signed_in, fake, acme):
-    _, pem, _ = _rsa_pair()
-    _, _, public = _rsa_pair()
-    signed_in(account='acme')
-
-    response = create(client, **{**WIN, 'keyPair': None, 'publicKey': public, 'privateKey': pem})
-
-    assert response.status_code == 400
-    assert response.json()['error']['details']['field'] == 'privateKey'
-    assert fake.created == []
-
-
-def test_the_kept_key_shows_the_windows_password(client, signed_in, fake, acme, monkeypatch):
+def _encrypted(key, text=b'Pa55-word!'):
     import base64
 
     from cryptography.hazmat.primitives.asymmetric import padding
 
-    from apps.compute import launch as compute_launch
-    from apps.compute.models import MachineKey
+    return base64.b64encode(key.public_key().encrypt(text, padding.PKCS1v15())).decode()
 
-    key, pem, _ = _rsa_pair()
-    data = base64.b64encode(key.public_key().encrypt(b'Pa55-word!', padding.PKCS1v15())).decode()
-    MachineKey.objects.create(vm_id='vm-win', key_name='win-1-key', private_key=compute_launch.seal(pem))
+
+def _password(client, monkeypatch, data):
     monkeypatch.setattr(resources, 'get_vm', lambda token, vm_id: {'id': vm_id, 'name': 'win-1', 'tags': []})
     monkeypatch.setattr(cloud, 'get_password_data', lambda token, vm_id: data)
+    return client.post('/api/v1/user/vms/vm-win/password', {'name': 'win-1'}, content_type='application/json')
+
+
+def test_the_projects_key_shows_the_windows_password(client, signed_in, fake, acme, monkeypatch):
+    from apps.compute.models import MachineKey
+
+    kept, key = _project_key()
+    MachineKey.objects.create(vm_id='vm-win', key_name=kept.key_name, project_key=kept)
     signed_in(account='acme')
 
-    response = client.post('/api/v1/user/vms/vm-win/password', {'name': 'win-1'}, content_type='application/json')
+    response = _password(client, monkeypatch, _encrypted(key))
 
     assert response.status_code == 200, response.content
     assert response.json()['data'] == {'password': 'Pa55-word!'}
@@ -938,11 +980,24 @@ def test_the_kept_key_shows_the_windows_password(client, signed_in, fake, acme, 
     assert entry.detail == {'ready': True} and 'Pa55' not in str(entry.__dict__)
 
 
-def test_no_kept_key_sends_the_client_to_the_key_file(client, signed_in, fake, acme, monkeypatch):
-    monkeypatch.setattr(resources, 'get_vm', lambda token, vm_id: {'id': vm_id, 'name': 'win-1', 'tags': []})
+def test_an_older_machines_own_kept_key_still_shows_its_password(client, signed_in, fake, acme, monkeypatch):
+    from apps.compute import launch as compute_launch
+    from apps.compute.models import MachineKey
+
+    key, pem, _ = _rsa_pair()
+    MachineKey.objects.create(vm_id='vm-win', key_name='win-1-key', private_key=compute_launch.seal(pem))
     signed_in(account='acme')
 
-    response = client.post('/api/v1/user/vms/vm-win/password', {'name': 'win-1'}, content_type='application/json')
+    response = _password(client, monkeypatch, _encrypted(key))
+
+    assert response.status_code == 200, response.content
+    assert response.json()['data'] == {'password': 'Pa55-word!'}
+
+
+def test_no_kept_key_sends_the_client_to_the_key_file(client, signed_in, fake, acme, monkeypatch):
+    signed_in(account='acme')
+
+    response = _password(client, monkeypatch, 'c2VjcmV0')
 
     assert response.status_code == 404
     assert response.json()['error']['code'] == 'no_saved_key'
@@ -966,4 +1021,23 @@ def test_the_machines_own_key_goes_with_it(client, signed_in, fake, acme, doomed
     assert response.status_code == 200, response.content
     assert response.json()['data']['deletedKeys'] == deleted
     assert gone == ([('kp-1', 'web-old-key')] if deleted else [])
+    assert not MachineKey.objects.filter(vm_id='vm-old').exists()
+
+
+def test_the_projects_windows_key_stays_when_its_last_machine_goes(client, signed_in, fake, acme, doomed,
+                                                                   monkeypatch):
+    from apps.compute.models import MachineKey, ProjectKey
+
+    kept, _ = _project_key()
+    MachineKey.objects.create(vm_id='vm-old', key_name=kept.key_name, project_key=kept)
+    gone = []
+    monkeypatch.setattr(resources, 'list_vms', lambda token: [{'id': 'vm-old', 'keyPair': kept.key_name}])
+    monkeypatch.setattr(cloud, 'delete_key_pair', lambda token, key_id, name: gone.append(name))
+    signed_in(account='acme')
+
+    response = client.delete('/api/v1/user/vms/vm-old')
+
+    assert response.status_code == 200, response.content
+    assert response.json()['data']['deletedKeys'] == [] and gone == []
+    assert ProjectKey.objects.filter(pk=kept.pk).exists()
     assert not MachineKey.objects.filter(vm_id='vm-old').exists()

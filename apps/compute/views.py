@@ -136,6 +136,11 @@ class VmCreateView(APIView):
                 _fail(err, 'The cloud did not accept this SSH key')
             record(request, 'keypair.create', resource_type='keypair', resource_name=plan['new_key']['name'])
 
+        project_key = None
+        if plan['windows_key']:
+            project_key = _windows_key(request, token, offer)
+            plan['create']['key_pair'] = project_key.key_name
+
         access_group = plan['access_group']
         group_id = None
         if access_group:
@@ -155,16 +160,16 @@ class VmCreateView(APIView):
         record(request, 'vm.create', resource_type='vm', resource_id=vm['id'], resource_name=name, detail=summary)
 
         made = plan['made_key']
-        if made:
-            # The key goes with this machine; a Windows one is kept to show
-            # the password again.
+        if project_key is not None:
             MachineKey.objects.update_or_create(
                 vm_id=vm['id'],
-                defaults={
-                    'key_name': made['name'],
-                    'key_id': key_id,
-                    'private_key': launch.seal(made['privateKey']) if made['privateKey'] else '',
-                },
+                defaults={'key_name': project_key.key_name, 'key_id': project_key.key_id, 'private_key': '',
+                          'project_key': project_key},
+            )
+        elif made:
+            # A key made for this machine goes with it.
+            MachineKey.objects.update_or_create(
+                vm_id=vm['id'], defaults={'key_name': made['name'], 'key_id': key_id, 'private_key': ''}
             )
 
         public_ip = None
@@ -184,6 +189,21 @@ class VmCreateView(APIView):
             },
             status=201,
         )
+
+
+def _windows_key(request, token: str, offer: dict):
+    """The project's Windows key, made the first time; audited when made."""
+    project_id = request.session.get('zadara_project_id') or ''
+    try:
+        key, added = launch.project_windows_key(token, project_id, offer['keyPairs'])
+    except ZadaraError as err:
+        record(request, 'keypair.create', resource_type='keypair', resource_name=launch.WINDOWS_KEY_NAME,
+               outcome=AuditLog.FAILURE, error_code=err.code)
+        _fail(err, 'The cloud did not accept the Windows key')
+    if added:
+        record(request, 'keypair.create', resource_type='keypair', resource_name=key.key_name,
+               detail={'windows': True})
+    return key
 
 
 def _create_access_group(request, token: str, group: dict) -> str:
@@ -290,7 +310,8 @@ class VmPasswordDataView(APIView):
 
 class VmPasswordView(APIView):
     """POST /api/v1/user/vms/{id}/password — a Windows machine's administrator
-    password, decrypted with the key the cabinet made for it and kept. Only
+    password, decrypted with the key the cabinet kept for it: its project's
+    Windows key, or for an older machine its own. Only
     for whoever the cloud lets read the machine; the password is not stored
     and never written to the audit log."""
 
@@ -301,8 +322,8 @@ class VmPasswordView(APIView):
         _refuse_system_vm(token, vm_id)
         name = (request.data.get('name') or '').strip()
 
-        made = MachineKey.objects.filter(vm_id=vm_id).exclude(private_key='').first()
-        if made is None:
+        made = MachineKey.objects.filter(vm_id=vm_id).select_related('project_key').first()
+        if made is None or not made.sealed_key:
             raise AppError(message='No key is kept for this machine: use the key file.', code='no_saved_key',
                            status_code=404)
 
@@ -316,7 +337,7 @@ class VmPasswordView(APIView):
         password = None
         if data:
             try:
-                password = launch.decrypt_windows_password(made.private_key, data)
+                password = launch.decrypt_windows_password(made.sealed_key, data)
             except (ValueError, TypeError, InvalidToken):
                 record(request, 'vm.password', resource_type='vm', resource_id=vm_id, resource_name=name,
                        outcome=AuditLog.FAILURE, error_code='wrong_key')
@@ -346,7 +367,8 @@ class VmDetailView(APIView):
             raise _hidden()
 
         vm['os'] = _image_os(token, vm.get('imageId'))
-        vm['passwordKept'] = MachineKey.objects.filter(vm_id=vm_id).exclude(private_key='').exists()
+        made = MachineKey.objects.filter(vm_id=vm_id).select_related('project_key').first()
+        vm['passwordKept'] = bool(made and made.sealed_key)
         return Response({'data': vm})
 
     def delete(self, request, vm_id: str):

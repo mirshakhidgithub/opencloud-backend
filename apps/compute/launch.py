@@ -54,6 +54,7 @@ PASSWORD_MIN = 10
 # with a public address answers nothing from outside.
 OPEN_PORTS = {'ssh': 22, 'rdp': 3389, 'http': 80, 'https': 443}
 WINDOWS_LOGIN = 'Administrator'
+WINDOWS_KEY_NAME = 'opencloud-windows'
 ACCESS_GROUP_SUFFIX = '-access'
 
 # How long to wait for the new machine's network interface before giving up on
@@ -417,36 +418,66 @@ def _key_body(public_key) -> str | None:
     return ' '.join(parts[:2]) if len(parts) >= 2 else None
 
 
-def _private_key_for(pem, public_key: str) -> str | None:
-    """The private half of a key made in the client's browser, kept so a
-    Windows password can be shown again. Refused unless it is the RSA key the
-    public one belongs to."""
-    if pem in (None, ''):
-        return None
-    if not isinstance(pem, str) or len(pem) > 16384:
-        raise _bad('The private key is not a PEM text.', 'privateKey')
-    try:
-        key = serialization.load_pem_private_key(pem.encode(), password=None)
-    except (ValueError, TypeError):
-        raise _bad('The private key is not an unencrypted RSA key in PEM.', 'privateKey')
-    if not isinstance(key, rsa.RSAPrivateKey):
-        raise _bad('The private key is not an RSA key.', 'privateKey')
-    derived = key.public_key().public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH)
-    if _key_body(derived.decode()) != _key_body(public_key):
-        raise _bad('The private key does not belong to this public key.', 'privateKey')
-    return pem
-
-
 def seal(text: str) -> str:
     return vault.fernet().encrypt(text.encode()).decode()
 
 
 def decrypt_windows_password(sealed_key: str, password_data: str) -> str:
     """The administrator password from the cloud's `passwordData` (RSA,
-    PKCS#1 v1.5), with a key kept by `MachineKey`."""
+    PKCS#1 v1.5), with a key kept by `ProjectKey` or, for an older machine,
+    `MachineKey`."""
     pem = vault.fernet().decrypt(sealed_key.encode())
     key = serialization.load_pem_private_key(pem, password=None)
     return key.decrypt(base64.b64decode(''.join(password_data.split())), padding.PKCS1v15()).decode()
+
+
+def project_windows_key(token: str, project_id: str, key_pairs: list[dict]):
+    """The project's Windows key, made on its first Windows machine, and
+    whether it was added to the cloud just now.
+
+    Windows images here run no first-boot script (tried 2026-12-22: a password
+    set by one never took), but they set a random administrator password and
+    hand it over encrypted with the machine's key. One key per project, kept
+    here, opens them all — no key pair per machine to pile up and delete.
+    A key deleted in the console is put back; a name taken by another key
+    moves this one to a free name.
+    """
+    from django.db import IntegrityError, transaction
+
+    from .models import ProjectKey
+
+    taken = {k['name']: k for k in key_pairs}
+    kept = ProjectKey.objects.filter(project_id=project_id).first()
+    if kept is not None:
+        there = taken.get(kept.key_name)
+        if there is not None and _key_body(there.get('publicKey')) in (None, _key_body(kept.public_key)):
+            return kept, False
+        name = kept.key_name if there is None else _free_key_name(WINDOWS_KEY_NAME, set(taken))
+        added = cloud.import_key_pair(token, name, kept.public_key)
+        kept.key_name, kept.key_id = name, added.get('id', '')
+        kept.save(update_fields=['key_name', 'key_id'])
+        return kept, True
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL,
+                            serialization.NoEncryption()).decode()
+    public = key.public_key().public_bytes(serialization.Encoding.OpenSSH,
+                                           serialization.PublicFormat.OpenSSH).decode()
+    name = _free_key_name(WINDOWS_KEY_NAME, set(taken))
+    added = cloud.import_key_pair(token, name, public)
+    try:
+        with transaction.atomic():
+            made = ProjectKey.objects.create(project_id=project_id, key_name=name, key_id=added.get('id', ''),
+                                             public_key=public, private_key=seal(pem))
+        return made, True
+    except IntegrityError:
+        # Another request made the project's key at the same moment: theirs
+        # is the one, this copy goes.
+        try:
+            cloud.delete_key_pair(token, added.get('id', ''), name)
+        except ZadaraError:
+            pass
+        return ProjectKey.objects.get(project_id=project_id), False
 
 
 def _free_key_name(base: str, taken: set[str]) -> str:
@@ -519,18 +550,18 @@ def validate(data: dict, offer: dict) -> dict:
     made_key = None
 
     windows = image['os'] == 'windows'
+    if windows:
+        # Made with the project's own key (`project_windows_key`), which the
+        # server keeps to show the password: whatever access is named here,
+        # an older page's key or password, is not used.
+        key_pair = public_key = password = ''
     if key_pair:
         known = next((k for k in offer['keyPairs'] if k['name'] == key_pair), None)
         if known is None:
             raise _bad('No such SSH key in this project.', 'keyPair')
-        if windows and known.get('rsa') is False:
-            raise _bad('Windows needs an RSA key: its administrator password is encrypted with it.', 'keyPair')
     if public_key:
         if not PUBLIC_KEY_RE.match(public_key) or len(public_key) > 16384:
             raise _bad('This does not look like an OpenSSH public key.', 'publicKey')
-        if windows and not public_key.startswith('ssh-rsa '):
-            raise _bad('Windows needs an RSA key (ssh-rsa): its administrator password is encrypted with it.',
-                       'publicKey')
         taken = {k['name'] for k in offer['keyPairs']}
         key_name = _text(data, 'keyName') or _free_key_name(f'{name}-key', taken)
         if not KEY_NAME_RE.match(key_name):
@@ -542,23 +573,15 @@ def validate(data: dict, offer: dict) -> dict:
         # as it is, not added again.
         new_key = None if same is not None else {'name': key_name, 'publicKey': public_key}
         key_pair = key_name
-        made_key = {'name': key_name, 'privateKey': _private_key_for(data.get('privateKey'), public_key)}
+        made_key = {'name': key_name}
 
     user_data = None
-    if password and windows:
-        # Windows images here do not run a first-boot script (tried
-        # 2026-12-22: the password never took), but they do set a random
-        # administrator password and hand it over encrypted with the key.
-        raise _bad('Windows signs in with an RSA key: the cloud encrypts its administrator password with it.',
-                   'access')
     if password:
         _check_password(password)
         user_data = _password_user_data(password)
 
     if image['os'] == 'linux' and not key_pair and not password:
         raise _bad('Choose how to sign in: an SSH key or a password.', 'access')
-    if windows and not key_pair:
-        raise _bad('Choose an RSA key: the cloud encrypts the Windows administrator password with it.', 'access')
 
     open_ports = data.get('openPorts') or []
     if not isinstance(open_ports, list) or not all(p in OPEN_PORTS for p in open_ports):
@@ -596,6 +619,7 @@ def validate(data: dict, offer: dict) -> dict:
         },
         'new_key': new_key,
         'made_key': made_key,
+        'windows_key': windows,
         'access_group': access_group,
         'public_ip': public_ip,
         'login': image['login'],
@@ -609,7 +633,7 @@ def validate(data: dict, offer: dict) -> dict:
             'publicIp': public_ip,
             'openPorts': open_ports,
             'deleteProtection': bool(data.get('deleteProtection')),
-            'access': 'key' if key_pair else 'password' if password else 'console',
+            'access': 'key' if key_pair or windows else 'password' if password else 'console',
         },
     }
 
@@ -767,6 +791,10 @@ def remove_machine_key(token: str, vm_id: str, result: dict) -> None:
     result.setdefault('deletedKeys', [])
     made = MachineKey.objects.filter(vm_id=vm_id).first()
     if made is None:
+        return
+    if made.project_key_id:
+        # The project's Windows key: the other machines' passwords need it.
+        made.delete()
         return
     try:
         others = [v for v in zadara_resources.list_vms(token) if v.get('id') != vm_id]
