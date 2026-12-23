@@ -33,10 +33,19 @@ QUANTITY = {
 }
 
 _CENT = Decimal('0.01')
+_ONE = Decimal(1)
 
 
 def _money(value: Decimal) -> Decimal:
     return value.quantize(_CENT, ROUND_HALF_UP)
+
+
+def whole(quantity: Decimal) -> Decimal:
+    """Resources are billed in whole units: the nearest one, half up — but
+    something held is never rounded away to nothing."""
+    if quantity <= 0:
+        return Decimal(0)
+    return max(quantity.quantize(_ONE, ROUND_HALF_UP), _ONE)
 
 
 def resolve_tariff(account: str) -> Tariff | None:
@@ -76,8 +85,9 @@ def cost_of(snapshots, rates: dict[str, Decimal]) -> dict:
     measurement (a GB held three days is 3 GB-days) for anyone who wants to
     check where the average came from.
 
-    Rounding the average before multiplying is deliberate: the figure shown and
-    the figure charged must be the same one, or the columns stop adding up.
+    The average is rounded to a whole unit (`whole`) before multiplying, and
+    deliberately so: resources are billed whole, and the figure shown and the
+    figure charged must be the same one, or the columns stop adding up.
 
     Accounts set not to count their scheduled backups are looked up here rather
     than passed in by each caller: every screen and the invoice price the same
@@ -101,7 +111,7 @@ def cost_of(snapshots, rates: dict[str, Decimal]) -> dict:
     lines = []
     total = Decimal(0)
     for resource, accumulated in sorted(unit_days.items()):
-        average = (accumulated / measured).quantize(_CENT, ROUND_HALF_UP) if measured else Decimal(0)
+        average = whole(accumulated / measured) if measured else Decimal(0)
         monthly = rates.get(resource, Decimal(0))
         cost = _money(average * monthly)
         total += cost
@@ -142,7 +152,7 @@ def estimate_month(measurements: dict, rates: dict[str, Decimal]) -> dict:
         # same order as a billed month. Multiplying the unrounded quantity while
         # showing the rounded one gave rows that did not multiply out, and adding
         # unrounded costs gave a total that was not the sum of the rows shown.
-        held = quantity.quantize(_CENT, ROUND_HALF_UP)
+        held = whole(quantity)
         monthly = rates.get(resource, Decimal(0))
         cost = _money(held * monthly)
         total += cost
