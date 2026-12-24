@@ -12,6 +12,8 @@ What must not happen:
   * a password left valid in the machine's user-data after the first sign-in.
 """
 
+import re
+
 import pytest
 
 from apps.audit.models import AuditLog
@@ -313,10 +315,11 @@ def test_a_machine_is_made_with_the_users_own_token(client, signed_in, fake, acm
     assert response.status_code == 201, response.content
     token, args = fake.created[0]
     assert token == 'tok-acme'
+    assert args.pop('user_data').startswith('#cloud-config\n')
     assert args == {
         'name': 'web-1', 'image_id': 'img-ubuntu', 'instance_type': 'z2.large', 'volume_type_id': SSD,
         'disk_gib': 30, 'subnet_id': 'net-1', 'security_group_ids': ['sg-default'], 'key_pair': 'laptop',
-        'user_data': None, 'protect': False,
+        'protect': False,
     }
     assert response.json()['meta']['login'] == 'ubuntu'
     entry = AuditLog.objects.get(action='vm.create')
@@ -363,6 +366,85 @@ def test_a_password_must_be_changed_at_the_first_sign_in(client, signed_in, fake
     assert 'chpasswd: { expire: true }' in user_data
     # Not written to our own log.
     assert 'Str0ng' not in str(AuditLog.objects.get(action='vm.create').detail)
+
+
+def _console_password(client, monkeypatch, vm_id='vm-new'):
+    monkeypatch.setattr(resources, 'get_vm', lambda token, vm_id: {'id': vm_id, 'name': 'web-1', 'tags': []})
+    return client.post(f'/api/v1/user/vms/{vm_id}/console-password', {'name': 'web-1'},
+                       content_type='application/json')
+
+
+def test_a_linux_machine_with_a_key_gets_a_password_for_its_screen(client, signed_in, fake, acme, monkeypatch):
+    import subprocess
+
+    from apps.compute.models import ConsolePassword
+
+    signed_in(account='acme')
+
+    response = create(client)
+
+    assert response.status_code == 201, response.content
+    assert response.json()['meta']['consolePassword'] is True
+    shown = _console_password(client, monkeypatch)
+    assert shown.status_code == 200, shown.content
+    login, password = shown.json()['data']['login'], shown.json()['data']['password']
+    assert login == 'ubuntu' and re.fullmatch(r'([a-z2-9]{4}-){3}[a-z2-9]{4}', password)
+
+    # The machine is given a hash of that very password, and SSH refuses it.
+    user_data = fake.created[0][1]['user_data']
+    hashed = re.search(r'^password: "(\$6\$([^$]+)\$[^"]+)"$', user_data, re.M)
+    again = subprocess.run(['openssl', 'passwd', '-6', '-salt', hashed[2], '-stdin'], input=password,
+                           capture_output=True, text=True, check=True).stdout.strip()
+    assert again == hashed[1]
+    assert 'ssh_pwauth: false' in user_data and 'expire: false' in user_data
+
+    # In the clear nowhere: not in the user-data, the database, the answer or the log.
+    assert password not in user_data and password not in response.content.decode()
+    assert password not in ConsolePassword.objects.get(vm_id='vm-new').password
+    assert AuditLog.objects.filter(action='vm.console_password', resource_id='vm-new').count() == 1
+    assert not any(password in str(e.__dict__) for e in AuditLog.objects.all())
+
+
+@pytest.mark.parametrize('changes', [
+    {'keyPair': None, 'password': 'Str0ng-password'},                    # the client's own password
+    {'imageId': 'img-win', 'size': 'z2.large', 'keyPair': None},         # Windows has its own
+])
+def test_no_screen_password_where_there_is_another(client, signed_in, fake, acme, monkeypatch, settings, changes):
+    settings.VM_ALLOW_WINDOWS = True
+    signed_in(account='acme')
+
+    response = create(client, **{**(WIN if 'imageId' in changes else {}), **changes})
+
+    assert response.status_code == 201, response.content
+    assert response.json()['meta']['consolePassword'] is False
+    missing = _console_password(client, monkeypatch)
+    assert missing.status_code == 404 and missing.json()['error']['code'] == 'no_saved_password'
+
+
+def test_a_machine_the_cloud_does_not_show_keeps_its_screen_password(client, signed_in, fake, acme, monkeypatch):
+    from apps.compute import launch as compute_launch
+    from apps.compute.models import ConsolePassword
+
+    ConsolePassword.objects.create(vm_id='vm-other', login='ubuntu', password=compute_launch.seal('abcd-efgh'))
+    signed_in(account='acme')
+
+    def refused(token, vm_id):
+        raise ZadaraError('forbidden', 'no', 403)
+
+    monkeypatch.setattr(resources, 'get_vm', refused)
+    response = client.post('/api/v1/user/vms/vm-other/console-password', {}, content_type='application/json')
+
+    assert response.status_code == 403 and 'abcd' not in response.content.decode()
+
+
+def test_the_screen_password_goes_with_the_machine(client, signed_in, fake, acme, doomed):
+    from apps.compute.models import ConsolePassword
+
+    ConsolePassword.objects.create(vm_id='vm-old', login='ubuntu', password='x')
+    signed_in(account='acme')
+
+    assert client.delete('/api/v1/user/vms/vm-old').status_code == 200
+    assert not ConsolePassword.objects.exists()
 
 
 def test_a_pasted_public_key_is_added_to_the_project_first(client, signed_in, fake, acme):

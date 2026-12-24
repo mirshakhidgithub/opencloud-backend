@@ -15,7 +15,7 @@ from apps.integrations.zadara import resources as zadara_resources
 from apps.integrations.zadara.exceptions import ZadaraError
 
 from . import launch
-from .models import MachineKey
+from .models import ConsolePassword, MachineKey
 
 # Zadara error code → the status we answer with.
 _STATUS_BY_CODE = {
@@ -175,6 +175,12 @@ class VmCreateView(APIView):
                 vm_id=vm['id'], defaults={'key_name': made['name'], 'key_id': key_id, 'private_key': ''}
             )
 
+        if plan['console_password']:
+            ConsolePassword.objects.update_or_create(
+                vm_id=vm['id'],
+                defaults={'login': plan['login'], 'password': launch.seal(plan['console_password'])},
+            )
+
         public_ip = None
         public_ip_status = 'none'
         if plan['public_ip']:
@@ -186,6 +192,7 @@ class VmCreateView(APIView):
                 'data': vm,
                 'meta': {
                     'login': plan['login'],
+                    'consolePassword': bool(plan['console_password']),
                     'publicIp': public_ip,
                     'publicIpStatus': public_ip_status,
                 },
@@ -352,6 +359,27 @@ class VmPasswordView(APIView):
         return Response({'data': {'password': password}})
 
 
+class VmConsolePasswordView(APIView):
+    """POST /api/v1/user/vms/{id}/console-password — the password a Linux
+    machine was made with, for its screen. Only for whoever the cloud lets read
+    the machine; every showing is audited, the password itself never is."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, vm_id: str):
+        token = _token(request)
+        _refuse_system_vm(token, vm_id)
+        name = (request.data.get('name') or '').strip()
+
+        kept = ConsolePassword.objects.filter(vm_id=vm_id).first()
+        if kept is None:
+            raise AppError(message='No password is kept for this machine.', code='no_saved_password', status_code=404)
+
+        password = launch.unseal(kept.password)
+        record(request, 'vm.console_password', resource_type='vm', resource_id=vm_id, resource_name=name)
+        return Response({'data': {'login': kept.login, 'password': password}})
+
+
 class VmDetailView(APIView):
     """GET /api/v1/user/vms/{id} — one machine, with the details a card needs;
     DELETE removes it."""
@@ -372,6 +400,7 @@ class VmDetailView(APIView):
         vm['os'] = _image_os(token, vm.get('imageId'))
         made = MachineKey.objects.filter(vm_id=vm_id).select_related('project_key').first()
         vm['passwordKept'] = bool(made and made.sealed_key)
+        vm['consolePassword'] = ConsolePassword.objects.filter(vm_id=vm_id).exists()
         return Response({'data': vm})
 
     def delete(self, request, vm_id: str):
@@ -388,6 +417,7 @@ class VmDetailView(APIView):
             _fail(err, 'The cloud did not delete the machine')
 
         launch.remove_machine_key(token, vm_id, result)
+        ConsolePassword.objects.filter(vm_id=vm_id).delete()
         record(request, 'vm.delete', resource_type='vm', resource_id=vm_id, resource_name=result['name'] or name,
                detail={k: result[k] for k in ('unprotected', 'releasedIps', 'deletedGroups', 'deletedKeys', 'leftovers',
                                                'gone')})

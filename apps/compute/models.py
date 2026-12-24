@@ -48,3 +48,20 @@ class MachineKey(models.Model):
 
     def __str__(self):
         return f'{self.key_name} → {self.vm_id}'
+
+
+class ConsolePassword(models.Model):
+    """The password of a Linux machine's user, for its screen (Console).
+
+    Made with a machine that is signed in to by key, so that a client who lost
+    the key still gets in. SSH does not take it. The machine is given only its
+    hash; if the client changes it inside, this copy stops being the real one.
+    """
+
+    vm_id = models.CharField(max_length=64, unique=True)
+    login = models.CharField(max_length=64)
+    password = models.TextField(help_text='Fernet-encrypted.')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self):
+        return f'{self.login} @ {self.vm_id}'

@@ -2,6 +2,7 @@ from django.urls import path
 
 from .views import (
     VmActionView,
+    VmConsolePasswordView,
     VmConsoleView,
     VmCreateOptionsView,
     VmCreateView,
@@ -23,6 +24,7 @@ urlpatterns = [
     path('vms/<str:vm_id>/console', VmConsoleView.as_view(), name='user-vm-console'),
     path('vms/<str:vm_id>/public-ip', VmPublicIpView.as_view(), name='user-vm-public-ip'),
     path('vms/<str:vm_id>/password', VmPasswordView.as_view(), name='user-vm-password'),
+    path('vms/<str:vm_id>/console-password', VmConsolePasswordView.as_view(), name='user-vm-console-password'),
     path('vms/<str:vm_id>/password-data', VmPasswordDataView.as_view(), name='user-vm-password-data'),
     path('vms/<str:vm_id>/metrics', VmMetricsView.as_view(), name='user-vm-metrics'),
 ]

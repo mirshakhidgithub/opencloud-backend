@@ -19,11 +19,15 @@ Defaults chosen here (settings can change them):
 - installers (ISO) and the cloud's own images are not offered, and Windows is
   off until its licences are priced (VM_ALLOW_WINDOWS);
 - a password is given to Linux through cloud-init and must be changed at the
-  first sign-in, so the copy left in the machine's user-data stops working.
+  first sign-in, so the copy left in the machine's user-data stops working;
+- a Linux machine signed in to by key also gets a password for its screen
+  (Console), kept sealed here and refused by SSH, for a client who loses the key.
 """
 
 import base64
 import re
+import secrets
+import subprocess
 import time
 from dataclasses import dataclass, field
 
@@ -48,6 +52,9 @@ KEY_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
 PUBLIC_KEY_RE = re.compile(r'^(ssh-(rsa|ed25519|dss)|ecdsa-sha2-nistp(256|384|521)|sk-[a-z0-9-]+@openssh\.com) [A-Za-z0-9+/=]+( [^\n\r]*)?$')
 MAX_DISK_GIB = 4096
 PASSWORD_MIN = 10
+# Typed by hand into the machine's screen, which takes no paste: small letters
+# and digits that are not mistaken for one another. 16 of 31 is 79 bits.
+CONSOLE_PASSWORD_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789'
 
 # Ports a machine's own group can open to the internet (`<name>-access`). The
 # VPC's default group lets in only its own members, so without one a machine
@@ -414,6 +421,27 @@ def _password_user_data(password: str) -> str:
     )
 
 
+def new_console_password() -> str:
+    groups = (''.join(secrets.choice(CONSOLE_PASSWORD_ALPHABET) for _ in range(4)) for _ in range(4))
+    return '-'.join(groups)
+
+
+def _console_user_data(password: str) -> str:
+    # Any program in the machine can read its user-data, and the image's user
+    # may become root: only a hash goes there. SSH stays with the key.
+    hashed = subprocess.run(['openssl', 'passwd', '-6', '-stdin'], input=password, capture_output=True, text=True,
+                            check=True, timeout=10).stdout.strip()
+    return '\n'.join(
+        [
+            '#cloud-config',
+            f'password: "{hashed}"',
+            'chpasswd: { expire: false }',
+            'ssh_pwauth: false',
+            '',
+        ]
+    )
+
+
 def _check_password(password: str) -> None:
     if len(password) < PASSWORD_MIN:
         raise _bad(f'The password needs at least {PASSWORD_MIN} characters.', 'password')
@@ -433,6 +461,10 @@ def _key_body(public_key) -> str | None:
 
 def seal(text: str) -> str:
     return vault.fernet().encrypt(text.encode()).decode()
+
+
+def unseal(sealed: str) -> str:
+    return vault.fernet().decrypt(sealed.encode()).decode()
 
 
 def decrypt_windows_password(sealed_key: str, password_data: str) -> str:
@@ -593,6 +625,11 @@ def validate(data: dict, offer: dict) -> dict:
         _check_password(password)
         user_data = _password_user_data(password)
 
+    console_password = None
+    if image['os'] == 'linux' and key_pair and not password and image['login']:
+        console_password = new_console_password()
+        user_data = _console_user_data(console_password)
+
     if image['os'] == 'linux' and not key_pair and not password:
         raise _bad('Choose how to sign in: an SSH key or a password.', 'access')
 
@@ -633,6 +670,7 @@ def validate(data: dict, offer: dict) -> dict:
         'new_key': new_key,
         'made_key': made_key,
         'windows_key': windows,
+        'console_password': console_password,
         'access_group': access_group,
         'public_ip': public_ip,
         'login': image['login'],
