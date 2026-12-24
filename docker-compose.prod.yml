@@ -134,10 +134,14 @@ services:
     # absent from `docker inspect` and from every other container. See DEPLOY.md.
     secrets:
       - zadara_provisioner_password
+      - backup_s3_access_key
+      - backup_s3_secret_key
     environment:
       DJANGO_SETTINGS_MODULE: config.settings.prod
       OPENCLOUD_PROCESS: worker
       ZADARA_PROVISIONER_PASSWORD_FILE: /run/secrets/zadara_provisioner_password
+      BACKUP_S3_ACCESS_KEY_FILE: /run/secrets/backup_s3_access_key
+      BACKUP_S3_SECRET_KEY_FILE: /run/secrets/backup_s3_secret_key
       REDIS_URL: redis://redis:6379/0
       CELERY_BROKER_URL: redis://redis:6379/0
       USE_REDIS_CACHE: 'true'
@@ -182,6 +186,11 @@ volumes:
 secrets:
   zadara_provisioner_password:
     file: ./secrets/zadara_provisioner_password
+  # The backup storage user's keys: same owner and mode, may be empty too.
+  backup_s3_access_key:
+    file: ./secrets/backup_s3_access_key
+  backup_s3_secret_key:
+    file: ./secrets/backup_s3_secret_key
 
 # Shared with the frontend stack so Next can reach `web` by name without either
 # service being exposed outside the host.

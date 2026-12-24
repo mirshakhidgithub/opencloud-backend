@@ -18,6 +18,8 @@ cryptography==44.0.1
 # admin panel has no Keystone identity to lean on, so it computes its own.
 pyotp==2.9.0
 requests==2.32.3
+# S3 for client backups. 1.35: later releases send checksums not every S3 takes.
+boto3==1.35.99
 
 # Tests
 pytest==8.3.4

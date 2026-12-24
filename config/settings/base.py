@@ -349,6 +349,14 @@ ZADARA_PROVISIONER_USERNAME = env('ZADARA_PROVISIONER_USERNAME', default='')
 ZADARA_PROVISIONER_PASSWORD = _secret('ZADARA_PROVISIONER_PASSWORD')
 ZADARA_PROVISIONER_PROJECT = env('ZADARA_PROVISIONER_PROJECT', default='')
 
+# Object storage for client backups: one service user, a bucket per project.
+# In production its keys come from files mounted into the worker alone.
+BACKUP_S3_ENDPOINT = env('BACKUP_S3_ENDPOINT', default='https://s3.opencloud.uz')
+BACKUP_S3_REGION = env('BACKUP_S3_REGION', default='us-east-1')
+BACKUP_S3_BUCKET_PREFIX = env('BACKUP_S3_BUCKET_PREFIX', default='opencloud-backup')
+BACKUP_S3_ACCESS_KEY = _secret('BACKUP_S3_ACCESS_KEY')
+BACKUP_S3_SECRET_KEY = _secret('BACKUP_S3_SECRET_KEY')
+
 # What a new client account is set up with — the choices an operator makes in
 # the console by hand, as ids of this cluster (see `manage.py zadara_quota_keys`).
 ZADARA_ONBOARDING_EDGENET_IP_POOL_ID = env('ZADARA_ONBOARDING_EDGENET_IP_POOL_ID', default='')
