@@ -812,6 +812,28 @@ def test_later_windows_machines_reuse_the_projects_key(client, signed_in, fake, 
     assert not AuditLog.objects.filter(action='keypair.create').exists()
 
 
+def test_the_windows_key_is_not_a_choice_for_linux(client, signed_in, fake, acme):
+    """Its private half stays on the server: a Linux machine made with it
+    could not be entered."""
+    kept, _ = _project_key()
+    fake.keys.append({'name': 'opencloud-windows', 'fingerprint': 'w', 'publicKey': kept.public_key})
+    signed_in(account='acme')
+
+    assert [k['name'] for k in offer(client)['keyPairs']] == ['laptop']
+
+    # A page opened before this change can still name it.
+    response = create(client, keyPair='opencloud-windows')
+    assert response.status_code == 400
+    assert not fake.created
+
+
+def test_the_clients_own_key_under_the_windows_name_is_still_offered(client, signed_in, fake, acme):
+    fake.keys.append({'name': 'opencloud-windows', 'fingerprint': 'x', 'publicKey': RSA_KEY})
+    signed_in(account='acme')
+
+    assert [k['name'] for k in offer(client)['keyPairs']] == ['laptop', 'opencloud-windows']
+
+
 def test_a_projects_key_deleted_in_the_console_is_put_back(client, signed_in, fake, acme):
     kept, _ = _project_key()
     signed_in(account='acme')

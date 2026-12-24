@@ -298,6 +298,19 @@ def _volume_types(types: list[dict], cap: Capacity) -> list[dict]:
     return result
 
 
+def _marked_keys(key_pairs: list[dict], project_id: str) -> list[dict]:
+    """The project's keys, its Windows key marked: the client never holds that
+    one's private half, so a Linux machine made with it could not be entered."""
+    from .models import ProjectKey
+
+    kept = ProjectKey.objects.filter(project_id=project_id).first()
+    return [
+        {**k, 'windows': kept is not None and k['name'] == kept.key_name
+         and _key_body(k.get('publicKey')) in (None, _key_body(kept.public_key))}
+        for k in key_pairs
+    ]
+
+
 def options(request, token: str) -> dict:
     account = resolve_account(request.user)
     if account.suspended:
@@ -364,7 +377,7 @@ def options(request, token: str) -> dict:
         'volumeTypes': volume_types,
         'subnets': subnets,
         'securityGroups': groups,
-        'keyPairs': results['keys'].value if results['keys'].ok else [],
+        'keyPairs': _marked_keys(results['keys'].value if results['keys'].ok else [], project_id or ''),
         'publicIp': {
             'available': cap.elastic_ips is None or cap.elastic_ips > 0,
             'free': cap.elastic_ips,
@@ -557,7 +570,7 @@ def validate(data: dict, offer: dict) -> dict:
         key_pair = public_key = password = ''
     if key_pair:
         known = next((k for k in offer['keyPairs'] if k['name'] == key_pair), None)
-        if known is None:
+        if known is None or known.get('windows'):
             raise _bad('No such SSH key in this project.', 'keyPair')
     if public_key:
         if not PUBLIC_KEY_RE.match(public_key) or len(public_key) > 16384:

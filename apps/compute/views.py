@@ -105,7 +105,10 @@ class VmCreateOptionsView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        return Response({'data': launch.options(request, _token(request))})
+        offer = launch.options(request, _token(request))
+        # The project's Windows key opens nothing for the client: not a choice.
+        offer['keyPairs'] = [k for k in offer['keyPairs'] if not k['windows']]
+        return Response({'data': offer})
 
 
 class VmCreateView(APIView):
