@@ -2,16 +2,11 @@
 
 import logging
 
+from apps.common.net import client_ip
+
 from .models import AdminAction, PlatformAdmin
 
 logger = logging.getLogger(__name__)
-
-
-def client_ip(request) -> str | None:
-    forwarded = request.META.get('HTTP_X_FORWARDED_FOR', '')
-    if forwarded:
-        return forwarded.split(',')[0].strip()
-    return request.META.get('REMOTE_ADDR')
 
 
 def record(
@@ -46,7 +41,7 @@ def record(
             outcome=outcome,
             error_code=error_code,
             detail=detail or {},
-            ip_address=client_ip(request),
+            ip_address=client_ip(request) or None,
             user_agent=request.META.get('HTTP_USER_AGENT', '')[:512],
         )
     except Exception:  # noqa: BLE001 - auditing is best-effort by design

@@ -24,8 +24,14 @@ urlpatterns = [
     path('api/v1/user/', include('apps.quotas.urls')),
     path('api/v1/user/', include('apps.monitoring.urls')),
     path('api/v1/user/', include('apps.billing.urls')),
+    path('api/v1/user/', include('apps.orders.user_urls')),
     path('api/v1/admin/', include('apps.admin_api.urls')),
     path('api/v1/admin/', include('apps.billing.admin_urls')),
+    # Paylov's server-to-server callback. Cabinet process only: it is reached
+    # from the customers' public host, never from the operators' panel.
+    path('api/v1/payments/', include('apps.orders.urls')),
+    # Self-service sign-up: applicants are not cloud users yet (see apps.signup).
+    path('api/v1/signup/', include('apps.signup.urls')),
     path('api/v1/', include('apps.common.urls')),
 ]
 

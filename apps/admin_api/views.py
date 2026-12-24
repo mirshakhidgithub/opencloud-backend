@@ -11,6 +11,7 @@ from rest_framework.generics import ListAPIView
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.accounts import system_resources
 from apps.accounts.models import User
 from apps.audit.models import AuditLog
 from apps.audit.services import record
@@ -60,7 +61,7 @@ class AdminResourcesView(APIView):
         requested = request.query_params.get('project_id')
         allowed = {requested} & set(projects) if requested else set(projects)
 
-        vms = [v for v in vms if v.get('projectId') in allowed]
+        vms = [v for v in system_resources.without_system_vms(vms) if v.get('projectId') in allowed]
         for vm in vms:
             vm['projectName'] = projects.get(vm.get('projectId') or '', '')
 
@@ -146,7 +147,7 @@ class AdminTenantsView(APIView):
 
         try:
             projects = zadara_service.list_domain_project_details(domain_id)
-            vms = zadara_resources.list_vms(zadara_service.get_service_token())
+            vms = system_resources.without_system_vms(zadara_resources.list_vms(zadara_service.get_service_token()))
         except ZadaraError as err:
             raise AppError(message='Failed to load account projects', code=err.code, status_code=502)
 

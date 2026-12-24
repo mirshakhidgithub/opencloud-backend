@@ -5,6 +5,9 @@ django-cors-headers==4.7.0
 drf-spectacular==0.28.0
 psycopg[binary]==3.2.13
 celery==5.4.0
+# Pinned: celery does not pin it, and kombu 5.7 refuses redis-py < 6.1 — a fresh
+# build pulled 5.7 and the worker could not reach the broker. 5.6.2 is what ran in production.
+kombu==5.6.2
 redis==5.2.1
 gunicorn==23.0.0
 # Serves Django's own static files (admin, Swagger UI) from gunicorn, so nginx
@@ -15,6 +18,8 @@ cryptography==44.0.1
 # admin panel has no Keystone identity to lean on, so it computes its own.
 pyotp==2.9.0
 requests==2.32.3
+# S3 for client backups. 1.35: later releases send checksums not every S3 takes.
+boto3==1.35.99
 
 # Tests
 pytest==8.3.4

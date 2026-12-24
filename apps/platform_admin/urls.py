@@ -16,6 +16,21 @@ from .billing_views import (
     InvoiceListView,
     TariffView,
 )
+from .order_views import (
+    OrderApproveView,
+    OrderDetailView,
+    OrderProvisionView,
+    OrderTransferReceivedView,
+    OrderRejectView,
+    OrdersView,
+    PaymentRefundView,
+    SubscriptionDetailView,
+    SubscriptionLedgerView,
+    SubscriptionResumeView,
+    SubscriptionsView,
+    SubscriptionSuspendView,
+    SubscriptionSyncView,
+)
 from .views import (
     AccountDetailView,
     AccountsView,
@@ -50,4 +65,33 @@ urlpatterns = [
     path('billing/<str:account>/profile', AccountProfileView.as_view(), name='platform-account-profile'),
     path('invoices', InvoiceListView.as_view(), name='platform-invoices'),
     path('tariffs', TariffView.as_view(), name='platform-tariffs'),
+    path('orders', OrdersView.as_view(), name='platform-orders'),
+    path('orders/<int:order_id>', OrderDetailView.as_view(), name='platform-order'),
+    path('orders/<int:order_id>/approve', OrderApproveView.as_view(), name='platform-order-approve'),
+    path('orders/<int:order_id>/reject', OrderRejectView.as_view(), name='platform-order-reject'),
+    path('orders/<int:order_id>/provision', OrderProvisionView.as_view(), name='platform-order-provision'),
+    path(
+        'orders/<int:order_id>/transfer-received',
+        OrderTransferReceivedView.as_view(),
+        name='platform-order-transfer-received',
+    ),
+    path('subscriptions', SubscriptionsView.as_view(), name='platform-subscriptions'),
+    path('subscriptions/<int:subscription_id>', SubscriptionDetailView.as_view(), name='platform-subscription'),
+    path(
+        'subscriptions/<int:subscription_id>/suspend',
+        SubscriptionSuspendView.as_view(),
+        name='platform-subscription-suspend',
+    ),
+    path(
+        'subscriptions/<int:subscription_id>/resume',
+        SubscriptionResumeView.as_view(),
+        name='platform-subscription-resume',
+    ),
+    path('subscriptions/<int:subscription_id>/sync', SubscriptionSyncView.as_view(), name='platform-subscription-sync'),
+    path(
+        'subscriptions/<int:subscription_id>/ledger',
+        SubscriptionLedgerView.as_view(),
+        name='platform-subscription-ledger',
+    ),
+    path('payments/<int:payment_id>/refund', PaymentRefundView.as_view(), name='platform-payment-refund'),
 ]

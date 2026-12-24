@@ -16,3 +16,5 @@ celerybeat-schedule*
 .run/
 celerybeat.pid
 .DS_Store
+# Mounted secret files (docker-compose.prod.yml `secrets:`) — never in git or the image.
+secrets/

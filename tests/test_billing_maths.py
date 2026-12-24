@@ -86,6 +86,41 @@ def test_quantity_is_the_average_not_the_sum(tariff):
     assert vcpu['unitDays'] == pytest.approx(31)
 
 
+def _snapshot(day, **shape):
+    UsageSnapshot.objects.create(
+        taken_on=date(2026, 12, day), taken_at=datetime(2026, 12, day, tzinfo=timezone.utc), account='Acme',
+        domain_id='dom-1', project_id='p-1', project_name='Alpha', **{**SHAPE, **shape},
+    )
+
+
+@pytest.mark.django_db
+def test_resources_are_billed_in_whole_units(tariff):
+    """8 days at 14 GB and 14 at 12 GB average 12.73 GB: billed as 13, never as a fraction."""
+    for day in range(1, 23):
+        _snapshot(day, ram_mb=14336 if day <= 8 else 12288, ssd_gib=154 if day <= 8 else 150)
+
+    lines = {line['resource']: line for line in
+             rate_engine.cost_of(UsageSnapshot.objects.all(), rate_engine.rate_map(tariff))['lines']}
+
+    assert lines['ram_gb']['quantity'] == 13 and lines['ram_gb']['cost'] == 13 * PRICES['ram_gb']
+    assert lines['ssd_gb']['quantity'] == 151
+
+
+@pytest.mark.parametrize('average, billed', [
+    ('0', '0'), ('0.2', '1'), ('1.49', '1'), ('1.5', '2'), ('6.36', '6'), ('12.73', '13'),
+])
+def test_a_resource_held_is_never_rounded_away(average, billed):
+    assert rate_engine.whole(Decimal(average)) == Decimal(billed)
+
+
+@pytest.mark.django_db
+def test_the_estimate_is_in_whole_units_too(tariff):
+    """2.5 GB of RAM on a machine is billed as 3."""
+    estimate = rate_engine.estimate_month({**SHAPE, 'ram_mb': 2560}, rate_engine.rate_map(tariff))
+
+    assert next(line for line in estimate['lines'] if line['resource'] == 'ram_gb')['quantity'] == 3
+
+
 @pytest.mark.django_db
 def test_a_thinly_measured_month_is_not_cheaper(tariff):
     """Billing is monthly: three sampled days bill the month, they do not discount it."""

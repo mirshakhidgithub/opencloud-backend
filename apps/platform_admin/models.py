@@ -15,7 +15,7 @@ replayed at admin-cabinet.opencloud.uz authenticates as nobody.
 """
 
 from django.contrib.auth.hashers import check_password, is_password_usable, make_password
-from django.db import models
+from django.db import models, transaction
 from django.utils import timezone
 
 # Roles inside the admin panel itself. Everyone can read; these gate the writes.
@@ -119,11 +119,16 @@ class PlatformAdmin(models.Model):
         return bool(self.locked_until and self.locked_until > timezone.now())
 
     def note_failure(self) -> None:
-        self.failed_attempts += 1
-        if self.failed_attempts >= MAX_FAILED_ATTEMPTS:
-            self.locked_until = timezone.now() + timezone.timedelta(minutes=LOCKOUT_MINUTES)
-            self.failed_attempts = 0
-        self.save(update_fields=['failed_attempts', 'locked_until'])
+        """A wrong second factor. Counted under a row lock: wrong codes sent
+        side by side must not each read the same count and all slip under it."""
+        with transaction.atomic():
+            row = PlatformAdmin.objects.select_for_update().only('failed_attempts', 'locked_until').get(pk=self.pk)
+            row.failed_attempts += 1
+            if row.failed_attempts >= MAX_FAILED_ATTEMPTS:
+                row.locked_until = timezone.now() + timezone.timedelta(minutes=LOCKOUT_MINUTES)
+                row.failed_attempts = 0
+            row.save(update_fields=['failed_attempts', 'locked_until'])
+        self.failed_attempts, self.locked_until = row.failed_attempts, row.locked_until
 
     def note_success(self, ip: str | None) -> None:
         self.failed_attempts = 0

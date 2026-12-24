@@ -7,9 +7,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# curl is here for the container healthcheck, not for the app.
+# curl: the container healthcheck. openssl: hashes a machine's Console password.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl \
+    curl openssl \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .

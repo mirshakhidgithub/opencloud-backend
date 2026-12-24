@@ -17,7 +17,9 @@ class ZadaraSessionBackend(BaseBackend):
         return None
 
     def get_user(self, user_id):
-        try:
-            return User.objects.get(pk=user_id)
-        except User.DoesNotExist:
+        # Read on every request: a user an operator blocks is signed out at
+        # their next click, not when the session would have run out.
+        user = User.objects.filter(pk=user_id).first()
+        if user is None or user.is_blocked:
             return None
+        return user

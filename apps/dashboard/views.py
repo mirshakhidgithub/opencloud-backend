@@ -4,6 +4,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.accounts import system_resources
 from apps.authentication import vault
 from apps.common.concurrency import gather
 from apps.common.exceptions import AppError
@@ -44,7 +45,10 @@ class DashboardView(APIView):
         )
         unavailable = [name for name, result in results.items() if not result.ok]
 
-        vms = results['vms'].value
+        # The cloud's own machines (a VPC's DNS server) and their disks are not
+        # the client's, so they are not in the client's totals either.
+        all_vms = results['vms'].value
+        vms = system_resources.without_system_vms(all_vms) if all_vms is not None else None
         summary['vms'] = (
             {
                 'total': len(vms),
@@ -58,6 +62,8 @@ class DashboardView(APIView):
         )
 
         volumes = results['storage'].value
+        if volumes is not None and all_vms is not None:
+            volumes = system_resources.without_system_volumes(volumes, all_vms)
         summary['storage'] = (
             {
                 'volumes': len(volumes),
